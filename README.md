@@ -21,8 +21,10 @@ network interface. Keep the workspace clear and run only one controller at a tim
 
 ## 2. Identify gravity (link masses, friction, torque scales)
 
-Static holds, each pose approached from below and from above, once without and
-once with model feedforward. Two runs: without the phone, then with it. The
+Static holds with model gravity feedforward, each pose approached from below
+and from above, so the arm only moves a few degrees off each pose. Two runs:
+without the phone, then with it. `--ff both` adds holds without feedforward
+(sag up to ~15 deg) to also identify the PD-path torque scale. The
 phone (177 g, position from CAD) is the known load that fixes the motor torque
 scales; the fit then solves link masses and CoMs, friction and both torque
 scales (PD path and `motor_cmd.tau` path) in one least squares.

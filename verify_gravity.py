@@ -2091,8 +2091,9 @@ def main() -> int:
                          "data/sysid_<LABEL>_<time>.npz")
     ap.add_argument("--payload", choices=("phone", "none"),
                     help="with --record: is the phone mounted")
-    ap.add_argument("--ff", choices=("both", "off", "model"), default="both",
-                    help="with --record: holds without / with model feedforward")
+    ap.add_argument("--ff", choices=("model", "both", "off"), default="model",
+                    help="with --record: holds with model feedforward (default; small "
+                         "deflection), or also without it (sags ~15 deg, adds the PD scale)")
     ap.add_argument("--fit", nargs="+", metavar="NPZ",
                     help="offline: fit link masses, friction and torque scales from "
                          "--record logs (with and without the phone)")
