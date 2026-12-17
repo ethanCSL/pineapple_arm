@@ -117,6 +117,81 @@ def build_id_sweep():
     return P
 
 
+# Sampling bounds for --record poses: joint range minus a margin, fore_arm below the
+# +42.6 deg hardware stop seen on 2026-12-16, arm_joint fixed (it carries no gravity).
+SAMPLE_MARGIN = 0.15
+SAMPLE_FORE_MAX = 0.65
+SAMPLE_SHOULDER_MAX = 1.75  # arm_base: at most ~10 deg past vertical
+SAMPLE_WRIST_ABS = 1.2      # 5dof / gripper_case
+SAMPLE_TABLE_CLEAR = 0.02  # m above the table plane
+SAMPLE_MAX_SAG = np.radians(15.0)
+
+
+def sample_id_poses(n=24, seed=0, n_cand=1500, delta=0.1):
+    """``n`` hold poses picked greedily for information on the gravity parameters.
+
+    Candidates are uniform in the joint box, collision-free with their approach
+    poses, above the table, and sag less than SAMPLE_MAX_SAG under PD alone. The
+    pick maximizes log det of the prior-scaled gravity information; the result is
+    ordered nearest-neighbour from CENTER to keep the moves short.
+    """
+    import gravity_fit as GF
+    rng = np.random.default_rng(seed)
+    model = GF.load_model(URDF_PATH)
+    data = model.createData()
+    lo = JOINT_LOW + SAMPLE_MARGIN
+    w = SAMPLE_WRIST_ABS
+    lo = np.maximum(lo, np.r_[-np.inf, -np.inf, -np.inf, -np.inf, -w, -w])
+    hi = np.minimum(JOINT_HIGH - SAMPLE_MARGIN,
+                    np.r_[np.inf, SAMPLE_SHOULDER_MAX, np.inf, SAMPLE_FORE_MAX, w, w])
+    cand = rng.uniform(lo, hi, (n_cand, NUM_MOTORS))
+    cand[:, 0] = 0.0
+    theta0 = GF.body_params(model)[:, :GF.GRAVITY_COLS]
+    scale = np.concatenate([np.r_[max(0.3 * abs(t[0]), 0.02), np.full(3, max(abs(t[0]), 0.05) * 0.03)]
+                            for t in theta0])
+    keep, rows = [], []
+    for q in cand:
+        sag = GF.settle(model, data, q, np.zeros(NUM_MOTORS), KP, np.zeros(NUM_MOTORS),
+                        np.ones(NUM_MOTORS), np.ones(NUM_MOTORS), np.zeros(NUM_MOTORS)) - q
+        if np.abs(sag).max() > SAMPLE_MAX_SAG:
+            continue
+        test = [q] + [np.clip(q + s * delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05) for s in (-1, 1)]
+        res = GF.collision_check(test, URDF_PATH)
+        if any(b for b, _ in res) or min(z for _, z in res) < TABLE_Z + SAMPLE_TABLE_CLEAR:
+            continue
+        Yf = GF.regressor(model, data, q)
+        Yg = np.concatenate([Yf[:, 10 * k:10 * k + GF.GRAVITY_COLS]
+                             for k in range(len(theta0))], axis=1)
+        keep.append(q)
+        rows.append(Yg[1:5] * scale / 0.05)  # joints with gravity, in prior-sigma units
+    info = np.eye(len(scale))
+    chosen = []
+
+    def ordered(idx):
+        P, out, cur = [keep[i] for i in idx], [], CENTER.copy()
+        while P:
+            k = int(np.argmin([np.abs(p - cur).max() for p in P]))
+            cur = P.pop(k); out.append(cur)
+        return np.array(out)
+
+    # Add the most informative candidate until n poses survive the path check.
+    while len(chosen) < len(keep):
+        best, best_val = None, -np.inf
+        for i, R in enumerate(rows):
+            if i in chosen:
+                continue
+            val = np.linalg.slogdet(info + R.T @ R)[1]
+            if val > best_val:
+                best, best_val = i, val
+        chosen.append(best)
+        info += rows[best].T @ rows[best]
+        if len(chosen) >= n:
+            ok = plan_check(ordered(chosen), delta, verbose=False)
+            if len(ok) >= n:
+                return ok[:n], len(keep)
+    return plan_check(ordered(chosen), delta, verbose=False), len(keep)
+
+
 def plan_check(poses, delta, payload=True, verbose=True):
     """Collision and table check of every hold pose and its two approach poses.
 
@@ -124,9 +199,13 @@ def plan_check(poses, delta, payload=True, verbose=True):
     """
     import gravity_fit as GF
     keep, lines = [], []
+    prev = np.zeros(NUM_MOTORS)  # the arm starts near the zero pose
     for p, pose in enumerate(poses):
-        cands = [pose] + [np.clip(pose + s * delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
-                          for s in (-1.0, 1.0)]
+        below, above = (np.clip(pose + s * delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+                        for s in (-1.0, 1.0))
+        # Ramps are straight in joint space: check points along each one.
+        legs = [(prev, below), (below, pose), (pose, above), (above, pose), (pose, below)]
+        cands = [a + t * (b - a) for a, b in legs for t in np.linspace(0, 1, 8)]
         res = GF.collision_check(cands, URDF_PATH)
         bad = sorted(set(sum([b for b, _ in res], [])))
         if not payload:
@@ -137,6 +216,7 @@ def plan_check(poses, delta, payload=True, verbose=True):
                      + ("ok" if not bad else "DROP " + "; ".join(bad)))
         if not bad:
             keep.append(pose)
+            prev = pose
     if verbose:
         print("\n".join(lines))
         print(f"[plan] {len(keep)}/{len(poses)} poses pass the self-collision check. "
@@ -1829,11 +1909,31 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
     return 0 if ok else 1
 
 
+def id_poses(args):
+    if args.poses == "grid":
+        return build_id_sweep()
+    poses, n_ok = sample_id_poses(args.n_poses, args.seed, delta=args.approach_delta)
+    print(f"[plan] sampled {len(poses)} of {n_ok} valid candidates (seed {args.seed})")
+    return poses
+
+
+def _print_sag(poses):
+    """Predicted PD-only sag per pose (deg), from the nominal model."""
+    import gravity_fit as GF
+    model = GF.load_model(URDF_PATH)
+    data = model.createData()
+    sag = np.array([GF.settle(model, data, q, np.zeros(NUM_MOTORS), KP, np.zeros(NUM_MOTORS),
+                              np.ones(NUM_MOTORS), np.ones(NUM_MOTORS), np.zeros(NUM_MOTORS)) - q
+                    for q in poses])
+    print("[plan] predicted sag with feedforward off, max over poses [deg]: "
+          + np.array2string(np.round(np.degrees(np.abs(sag).max(0)), 1)))
+
+
 def record(args) -> int:
     if args.payload is None:
         print("--record needs --payload phone|none")
         return 1
-    poses = plan_check(build_id_sweep(), args.approach_delta,
+    poses = plan_check(id_poses(args), args.approach_delta,
                        payload=args.payload == "phone", verbose=False)
     modes = {"both": (False, True), "off": (False,), "model": (True,)}[args.ff]
     n = len(poses) * len(modes) * 2
@@ -1897,7 +1997,7 @@ class _SimProbe(GravityProbe):
 
 def sysid_selftest(seeds=range(10)) -> int:
     import gravity_fit as GF
-    poses = plan_check(build_id_sweep(), 0.1, verbose=False)
+    poses = sample_id_poses()[0]
     res = [GF.selftest(poses, KP, KD, JOINT_LOW, JOINT_HIGH, seed=s, verbose=(s == 0))
            for s in seeds]
     print(f"[sysid-selftest] {sum(res)}/{len(res)} simulated arms PASS")
@@ -1982,6 +2082,10 @@ def main() -> int:
     ap.add_argument("--out", default=None, help="output .npz path for collection")
     ap.add_argument("--plan", action="store_true",
                     help="list the --record hold poses with the collision/table check")
+    ap.add_argument("--poses", choices=("sample", "grid"), default="sample",
+                    help="--record poses: sampled for information (default) or the grid sweep")
+    ap.add_argument("--n-poses", type=int, default=24, help="number of sampled poses")
+    ap.add_argument("--seed", type=int, default=0, help="pose sampling seed")
     ap.add_argument("--record", metavar="LABEL",
                     help="collect holds for --fit (e.g. nophone / phone) -> "
                          "data/sysid_<LABEL>_<time>.npz")
@@ -2021,7 +2125,9 @@ def main() -> int:
     if args.sysid_selftest:
         return sysid_selftest()
     if args.plan:
-        plan_check(build_id_sweep(), args.approach_delta)
+        poses = id_poses(args)
+        plan_check(poses, args.approach_delta)
+        _print_sag(poses)
         return 0
     if args.record:
         return record(args)

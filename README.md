@@ -29,15 +29,18 @@ scales (PD path and `motor_cmd.tau` path) in one least squares.
 
 ```bash
 python verify_gravity.py --sysid-selftest      # simulated arms, no hardware
-python verify_gravity.py --plan                # hold poses, self-collision, table plane
+python verify_gravity.py --plan                # sampled hold poses, collision, sag
 python verify_gravity.py eth0 --record nophone --payload none
 python verify_gravity.py eth0 --record phone --payload phone
 python verify_gravity.py --fit data/sysid_nophone_*.npz data/sysid_phone_*.npz
 python verify_gravity.py --fit data/sysid_nophone_*.npz data/sysid_phone_*.npz --write
 ```
 
-- `--plan` marks poses whose lowest point is under the table plane (`BELOW`);
-  those are only safe with the gripper past the open table edge.
+- Poses are sampled (`--seed`, `--n-poses`, default 24) inside the joint range,
+  with fore_arm below +0.65 rad, arm_base below 1.75 rad and the wrist within
+  +-1.2 rad, 20 mm above the table, at most 15 deg PD-only sag, and picked for
+  the most information on the link parameters. Every hold pose and every ramp
+  between them is checked for self-collision. `--poses grid` uses the old sweep.
 - `--fit` prints the scales, friction, residual before/after and the link
   masses/CoMs. A fit outside the plausibility limits (scale 0.8-1.25, mass
   0.5-2x, CoM shift 50 mm, friction >= 0) is rejected and nothing is written.
