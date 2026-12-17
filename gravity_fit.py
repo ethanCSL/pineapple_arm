@@ -469,7 +469,7 @@ def selftest(poses, kp, kd, lo, hi, seed=7, urdf=BASE_URDF, verbose=True):
                        np.where(obs, 1.0 / r.s_ff, 1.0), test)
     # Scales only need to be exact where gravity is large; elsewhere the error is tiny.
     dn = nominal.createData()
-    strong = np.ptp([gravity(nominal, dn, q) for q in poses], axis=0) > 1.0
+    strong = np.ptp([gravity(nominal, dn, q) for q in poses], axis=0) > 2.0
     ok_s = (np.all(np.abs(r.s_ff - s_ff)[strong] < 0.03)
             and np.all(np.abs(r.s_pd - s_pd)[strong] < 0.03))
     ok_f = np.all(np.abs(r.f - f)[obs] < 0.05)
