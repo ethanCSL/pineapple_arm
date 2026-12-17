@@ -424,41 +424,74 @@
       velocity="0" />
   </joint>
 
-  <!-- iPhUMI 17 wrist: adapter + phone holder, phone, TCP. Frame mapping from the
-       Fusion gripper frame G (mm): link = (Gy + 5, -(Gx - 0.47), Gz + 1.04).
-       Masses are estimates (adapter 11.1 cm3 PLA, holder guessed); phone = 177 g spec. -->
+  <!-- iPhUMI 17 wrist, measured in Fusion "1_robot arm taiwan_v2_iphumi17" v10.
+       Gripper frame G (mm) -> gripper_case_link: (Gy + 5, -(Gx - 0.47), Gz + 1.04);
+       checked with the 5dof/6dof CoMs (within 2 mm). Phone side = +z.
+       Masses: phone 177 g (Apple spec); printed parts = CAD volume x 1.24 g/cm3 x 0.8. -->
   <link name="phone_mount_link">
     <inertial>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <mass value="0.052"/>
-      <inertia ixx="1.5e-05" ixy="0" ixz="0" iyy="1.5e-05" iyz="0" izz="1.5e-05"/>
+      <mass value="0.056"/>
+      <inertia ixx="4.0e-05" ixy="0" ixz="0" iyy="2.0e-05" iyz="0" izz="4.0e-05"/>
     </inertial>
+    <!-- holder clamp (wraps the phone) and wrist adapter, CAD bounding boxes -->
     <collision>
-      <origin xyz="0.0012 0.0013 -0.0143" rpy="0 0 0"/>
-      <geometry><box size="0.030 0.045 0.0245"/></geometry>
+      <origin xyz="0.0005 -0.0112 0.0149" rpy="0 0 0"/>
+      <geometry><box size="0.0341 0.1597 0.0870"/></geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.0042 0.0298 -0.0215" rpy="0 0 0"/>
+      <geometry><box size="0.0380 0.0574 0.0237"/></geometry>
     </collision>
   </link>
   <joint name="phone_mount_joint" type="fixed">
     <parent link="gripper_case_link"/>
     <child link="phone_mount_link"/>
-    <origin xyz="0.0388 -0.0235 0.0681" rpy="0 0 0"/>
+    <origin xyz="0.0383 -0.0294 0.0702" rpy="0 0 0"/>
   </joint>
   <link name="phone_link">
     <inertial>
-      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <origin xyz="0 0 0" rpy="0 0.2618 0"/>
       <mass value="0.177"/>
       <inertia ixx="4.06e-04" ixy="0" ixz="0" iyy="7.63e-05" iyz="0" izz="3.31e-04"/>
     </inertial>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><box size="0.030 0.146 0.073"/></geometry>
+      <origin xyz="0.0008 -0.0023 -0.0005" rpy="0 0.2618 0"/>
+      <geometry><box size="0.012 0.1468 0.0715"/></geometry>
     </collision>
   </link>
   <joint name="phone_joint" type="fixed">
     <parent link="gripper_case_link"/>
     <child link="phone_link"/>
-    <origin xyz="0.0439 -0.0395 0.1016" rpy="0 0 0"/>
+    <origin xyz="0.04104 -0.03677 0.10319" rpy="0 0 0"/>
   </joint>
+  <!-- Camera frames: x = optical axis (15 deg down toward the fingers), y left, z up.
+       *_optical: ROS optical convention (z forward, x right, y down). -->
+  <link name="main_camera"/>
+  <joint name="main_camera_joint" type="fixed">
+    <parent link="gripper_case_link"/>
+    <child link="main_camera"/>
+    <origin xyz="0.05380 0.00090 0.12103" rpy="0 0.2618 0"/>
+  </joint>
+  <link name="main_camera_optical"/>
+  <joint name="main_camera_optical_joint" type="fixed">
+    <parent link="main_camera"/>
+    <child link="main_camera_optical"/>
+    <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
+  </joint>
+  <link name="ultrawide_camera"/>
+  <joint name="ultrawide_camera_joint" type="fixed">
+    <parent link="gripper_case_link"/>
+    <child link="ultrawide_camera"/>
+    <origin xyz="0.05380 0.02010 0.12103" rpy="0 0.2618 0"/>
+  </joint>
+  <link name="ultrawide_camera_optical"/>
+  <joint name="ultrawide_camera_optical_joint" type="fixed">
+    <parent link="ultrawide_camera"/>
+    <child link="ultrawide_camera_optical"/>
+    <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
+  </joint>
+  <!-- TCP: fingertip midpoint, G (0.47, 236.21, -1.04) -->
   <link name="tcp"/>
   <joint name="tcp_joint" type="fixed">
     <parent link="gripper_case_link"/>
