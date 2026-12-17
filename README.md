@@ -14,10 +14,38 @@ conda activate mujoco-learning
 python -c "import numpy, pinocchio, scipy, matplotlib, unitree_sdk2py; print('OK')"
 ```
 
-The robot model is `model/robot.urdf`. Replace `eth0` below with your robot's
+The robot model is `model/robot_iphumi17.urdf`: the arm with the iPhone 17 wrist
+mount, the phone, the 26.1 mm finger extension and a `tcp` frame (0.2412 m along
+`gripper_case_link` x). The old `model/robot.urdf` is kept unchanged. Replace `eth0` below with your robot's
 network interface. Keep the workspace clear and run only one controller at a time.
 
-## 2. Verify gravity for each joint
+## 2. Identify gravity (link masses, friction, torque scales)
+
+Static holds, each pose approached from below and from above, once without and
+once with model feedforward. Two runs: without the phone, then with it. The
+phone (177 g, position from CAD) is the known load that fixes the motor torque
+scales; the fit then solves link masses and CoMs, friction and both torque
+scales (PD path and `motor_cmd.tau` path) in one least squares.
+
+```bash
+python verify_gravity.py --sysid-selftest      # simulated arms, no hardware
+python verify_gravity.py --plan                # hold poses, self-collision, table plane
+python verify_gravity.py eth0 --record nophone --payload none
+python verify_gravity.py eth0 --record phone --payload phone
+python verify_gravity.py --fit data/sysid_nophone_*.npz data/sysid_phone_*.npz
+python verify_gravity.py --fit data/sysid_nophone_*.npz data/sysid_phone_*.npz --write
+```
+
+- `--plan` marks poses whose lowest point is under the table plane (`BELOW`);
+  those are only safe with the gripper past the open table edge.
+- `--fit` prints the scales, friction, residual before/after and the link
+  masses/CoMs. A fit outside the plausibility limits (scale 0.8-1.25, mass
+  0.5-2x, CoM shift 50 mm, friction >= 0) is rejected and nothing is written.
+- `--write` saves `model/robot_iphumi17_calibrated.urdf` (used by `arm_ff.py`
+  when present) and `model/tau_cmd_scale.json` (1/s for the joints that carry
+  gravity, old values under `previous`). Delete the calibrated URDF to go back.
+
+## 2b. Older per-joint gravity check
 
 Preview the measurement poses, collect a hardware log, then inspect the scales:
 

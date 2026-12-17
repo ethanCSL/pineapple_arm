@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 import numpy as np
 
@@ -25,9 +26,18 @@ TIME_SOURCE = "state_arrival_perf_counter"
 JOINT_NAMES = ["arm_joint", "arm_base_joint", "upper_arm_joint",
                "fore_arm_joint", "5dof_joint", "gripper_case_joint"]
 
-# Hard joint limits from pineapple_arm.xml (radians).
-JOINT_LOW = np.array([-1.5708, 0.0, -3.1416, -1.5708, -1.5708, -1.5708])
-JOINT_HIGH = np.array([1.5708, 3.1416, 0.0, 1.7453, 1.5708, 1.5708])
+URDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "model", "robot_iphumi17.urdf")
+
+
+def _urdf_limits(path=URDF_PATH):
+    """Joint limits (radians) read from the URDF without pinocchio."""
+    lim = {j.get("name"): j.find("limit") for j in ET.parse(path).getroot().iter("joint")}
+    return (np.array([float(lim[n].get("lower")) for n in JOINT_NAMES]),
+            np.array([float(lim[n].get("upper")) for n in JOINT_NAMES]))
+
+
+JOINT_LOW, JOINT_HIGH = _urdf_limits()
 
 CENTER = np.array([0.0, 0.8, -0.8, 0.3, 0.0, 0.0])
 
@@ -38,6 +48,7 @@ KD = np.array([0.5, 1.0, 1.0, 0.5, 0.5, 0.5])
 # Live safety limits (shared motor torque and velocity limits).
 MOTOR_TAU_LIMIT = np.array([27.0, 27.0, 27.0, 7.0, 7.0, 7.0])
 SAFETY_TAU = 0.90 * MOTOR_TAU_LIMIT
+FF_LIMIT = 0.6 * MOTOR_TAU_LIMIT  # cap on the --record feedforward
 DQ_LIMIT = np.array([30.0, 10.0, 10.0, 30.0, 30.0, 30.0])  # rad/s abort ceiling
 
 # Bodies 0..5 of the pinocchio model are the six arm links; the gravity-relevant
@@ -84,6 +95,88 @@ def build_pose_sweep(density: int = 1) -> np.ndarray:
 
     P = np.array(poses, dtype=float)
     return np.clip(P, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+
+
+# Arm-only setup: table top 55 mm below the arm_joint origin (URDF base frame).
+TABLE_Z = 0.192735 - 0.055
+
+
+def build_id_sweep():
+    """Hold poses for --record: the gravity sweep plus wrist poses that move the
+    phone around the 5dof and gripper_case axes."""
+    poses = list(build_pose_sweep())
+    for v in (-1.0, 1.0):
+        p = CENTER.copy(); p[5] = v; poses.append(p)
+    for combo in ([0.0, 1.2, -0.4, 0.6, 0.4, 0.8],
+                  [0.0, 0.4, -1.2, -0.3, -0.4, -0.8],
+                  [0.0, 1.0, -1.0, 0.6, 0.0, 0.0],
+                  [0.0, 0.6, -0.6, 0.0, 0.8, 1.0],
+                  [0.0, 0.9, -1.3, 0.5, -0.8, -1.0]):
+        poses.append(np.array(combo))
+    P = np.clip(np.array(poses, float), JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+    return P
+
+
+def plan_check(poses, delta, payload=True, verbose=True):
+    """Collision and table check of every hold pose and its two approach poses.
+
+    Returns the poses that pass. Needs pinocchio with coal.
+    """
+    import gravity_fit as GF
+    keep, lines = [], []
+    for p, pose in enumerate(poses):
+        cands = [pose] + [np.clip(pose + s * delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+                          for s in (-1.0, 1.0)]
+        res = GF.collision_check(cands, URDF_PATH)
+        bad = sorted(set(sum([b for b, _ in res], [])))
+        if not payload:
+            bad = [b for b in bad if "phone_link" not in b]
+        low = 1000 * (min(z for _, z in res) - TABLE_Z)
+        note = f"lowest {low:+5.0f} mm vs table plane" + ("  BELOW" if low < 10 else "")
+        lines.append(f"  {p:2d}: {np.array2string(np.round(pose, 3))}  {note}  "
+                     + ("ok" if not bad else "DROP " + "; ".join(bad)))
+        if not bad:
+            keep.append(pose)
+    if verbose:
+        print("\n".join(lines))
+        print(f"[plan] {len(keep)}/{len(poses)} poses pass the self-collision check. "
+              "BELOW = under the table plane: only safe past the open table edge.")
+    return np.array(keep)
+
+
+def _ff_model(payload):
+    """Raw gravity feedforward from the nominal URDF, payload in or out."""
+    import gravity_fit as GF
+    model = GF.load_model(URDF_PATH)
+    data = model.createData()
+    pb, pphi = GF.payload_params(model, URDF_PATH)
+
+    def ff(q):
+        g = GF.gravity(model, data, q)
+        if not payload:
+            g -= GF.regressor(model, data, q)[:, 10 * pb:10 * pb + 10] @ pphi
+        return np.clip(g, -FF_LIMIT, FF_LIMIT)
+    return ff
+
+
+def run_fit(paths, write=False, fit_bias=False):
+    import gravity_fit as GF
+    model = GF.load_model(GF.BASE_URDF)
+    holds = GF.Holds.concat([GF.holds_from_log(load_log(p)) for p in paths])
+    r = GF.fit(model, holds, GF.payload_params(model, GF.BASE_URDF), fit_bias=fit_bias)
+    print(GF.report(model, r))
+    for run in np.unique(holds.run):
+        m = holds.run == run
+        print(f"[fit] {run}: {int(holds.ok[m].sum())}/{int(m.sum())} static holds")
+    if not write:
+        print("[fit] dry: add --write to save the URDF and tau_cmd_scale.json")
+        return 0 if r.accepted else 3
+    if not r.accepted:
+        print("[fit] REJECTED: nothing written")
+        return 3
+    print(f"[fit] wrote {GF.write_urdf(model, r)}")
+    print(f"[fit] wrote {GF.write_tau_cmd_scale(r, paths)}")
+    return 0
 
 
 class GravityProbe:
@@ -164,19 +257,22 @@ class GravityProbe:
                 raise TimeoutError("No rt/lowstate received; is the arm up?")
             time.sleep(0.01)
 
-    def _write(self, q_des):
-        """Send one PD command with zero feedforward (comp OFF)."""
+    def _write(self, q_des, tau_ff=None):
+        """Send one PD command; ``tau_ff`` is the raw motor_cmd.tau (default 0)."""
         q_des = np.asarray(q_des, float)
+        tau_ff = np.zeros(NUM_MOTORS) if tau_ff is None else np.asarray(tau_ff, float)
         # np.clip does NOT remove NaN/Inf -- refuse rather than publish it.
-        if q_des.shape != (NUM_MOTORS,) or not np.all(np.isfinite(q_des)):
-            raise ValueError(f"refusing to publish non-finite command: q={q_des}")
+        if (q_des.shape != (NUM_MOTORS,) or not np.all(np.isfinite(q_des))
+                or tau_ff.shape != (NUM_MOTORS,) or not np.all(np.isfinite(tau_ff))):
+            raise ValueError(f"refusing to publish non-finite command: q={q_des} tau={tau_ff}")
         q_des = np.clip(q_des, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+        tau_ff = np.clip(tau_ff, -FF_LIMIT, FF_LIMIT)
         for i in range(NUM_MOTORS):
             self.low_cmd.motor_cmd[i].q = float(q_des[i])
             self.low_cmd.motor_cmd[i].kp = float(self.kp[i])
             self.low_cmd.motor_cmd[i].dq = 0.0
             self.low_cmd.motor_cmd[i].kd = float(self.kd[i])
-            self.low_cmd.motor_cmd[i].tau = 0.0  # gravity comp OFF
+            self.low_cmd.motor_cmd[i].tau = float(tau_ff[i])
         self.low_cmd.crc = self.crc.Crc(self.low_cmd)
         self.pub.Write(self.low_cmd)
 
@@ -214,15 +310,18 @@ class GravityProbe:
             raise RuntimeError(self._violation_str(j, qk, dqk, tauk)
                                + f" ({self.trip_samples} consec)")
 
-    def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True):
+    def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None):
         """Smoothly PD-interpolate from the current measured pose to ``target``.
 
+        The feedforward blends from the last one sent to ``tau_ff`` (default 0).
         ``watchdog=False`` disables the safety check (used by ``safe_return`` so an
         abort can always bring the arm down).
         """
         self._reset_trips()
         start = self.snapshot()[0]
         target = np.asarray(target, float)
+        ff0 = getattr(self, "_last_ff", np.zeros(NUM_MOTORS))
+        ff1 = np.zeros(NUM_MOTORS) if tau_ff is None else np.asarray(tau_ff, float)
         steps = max(1, int(duration / dt))
         for k in range(steps):
             step_start = time.perf_counter()
@@ -230,7 +329,8 @@ class GravityProbe:
             if watchdog:
                 self._watchdog(qk, dqk, tauk, arrival, valid)
             phase = (k + 1) / steps
-            self._write(start * (1 - phase) + target * phase)
+            self._last_ff = ff0 * (1 - phase) + ff1 * phase
+            self._write(start * (1 - phase) + target * phase, self._last_ff)
             sleep = dt - (time.perf_counter() - step_start)
             if sleep > 0:
                 time.sleep(sleep)
@@ -241,7 +341,7 @@ class GravityProbe:
         Always attempted on exit/abort so the arm never stays stuck holding a pose.
         """
         try:
-            self.ramp_to(CENTER, duration=3.0, dt=dt, watchdog=False)
+            self.ramp_to(CENTER, duration=3.0, dt=dt, watchdog=False)  # ff fades to 0
             self.ramp_to(np.zeros(NUM_MOTORS), duration=3.0, dt=dt, watchdog=False)
         except Exception as e:  # never let recovery raise
             print(f"[collect] safe_return best-effort error: {e}")
@@ -254,13 +354,20 @@ class GravityProbe:
         the single worst sample: small hardware buzz averages out of ``mean(tau)``
         and must not flag an otherwise-good hold.
         """
+        h = self.hold(pose, None, settle_s, window_s, dq_tol, tau_std_tol, dt)
+        return h["q"], h["dq_stat"], h["tau_std"], h["tau_est"], h["ok"]
+
+    def hold(self, pose, tau_ff=None, settle_s=2.5, window_s=0.8, dq_tol=0.1,
+             tau_std_tol=0.5, dt=DT):
+        """Hold ``pose`` with feedforward ``tau_ff``; window means and static flag."""
+        self._last_ff = np.zeros(NUM_MOTORS) if tau_ff is None else np.asarray(tau_ff, float)
         self._reset_trips()
         n_settle = max(1, int(settle_s / dt))
         for _ in range(n_settle):
             step_start = time.perf_counter()
             qk, dqk, tauk, arrival, valid = self.snapshot()
             self._watchdog(qk, dqk, tauk, arrival, valid)
-            self._write(pose)
+            self._write(pose, self._last_ff)
             sleep = dt - (time.perf_counter() - step_start)
             if sleep > 0:
                 time.sleep(sleep)
@@ -271,7 +378,7 @@ class GravityProbe:
             qk, dqk, tauk, arrival, valid = self.snapshot()
             self._watchdog(qk, dqk, tauk, arrival, valid)
             qs.append(qk); dqs.append(dqk); taus.append(tauk)
-            self._write(pose)
+            self._write(pose, self._last_ff)
             sleep = dt - (time.perf_counter() - step_start)
             if sleep > 0:
                 time.sleep(sleep)
@@ -279,7 +386,44 @@ class GravityProbe:
         dq_stat = float(np.median(np.max(np.abs(dqs), axis=1)))  # median speed
         tau_std = float(np.max(np.std(taus, axis=0)))            # torque steadiness
         static_ok = dq_stat < dq_tol and tau_std < tau_std_tol
-        return qs.mean(0), dq_stat, tau_std, taus.mean(0), static_ok
+        return dict(q=qs.mean(0), dq=dqs.mean(0), tau_est=taus.mean(0),
+                    dq_stat=dq_stat, tau_std=tau_std, ok=bool(static_ok))
+
+    def run_id_sweep(self, poses, ff_fn, ff_modes=(False, True), approach_delta=0.1,
+                     ramp_s=2.0, **hold_kw):
+        """Holds for gravity_fit: per pose and ff mode, approach from below then above.
+
+        ``ff_fn(q_des)`` is the model gravity sent raw as motor_cmd.tau on ff holds.
+        """
+        rows = {k: [] for k in ("h_q", "h_dq", "h_q_des", "h_tau_ff", "h_tau_est",
+                                "h_side", "h_ok", "h_ff_on", "h_tau_std")}
+        abort_reason = ""
+        try:
+            for p, pose in enumerate(poses):
+                for ff_on in ff_modes:
+                    ff = ff_fn(pose) if ff_on else np.zeros(NUM_MOTORS)
+                    for side in (+1.0, -1.0):
+                        start = np.clip(pose - side * approach_delta,
+                                        JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+                        self.ramp_to(start, duration=ramp_s, tau_ff=ff)
+                        h = self.hold(pose, ff, **hold_kw)
+                        for k, v in (("h_q", h["q"]), ("h_dq", h["dq"]), ("h_q_des", pose),
+                                     ("h_tau_ff", ff), ("h_tau_est", h["tau_est"]),
+                                     ("h_side", side), ("h_ok", h["ok"]),
+                                     ("h_ff_on", ff_on), ("h_tau_std", h["tau_std"])):
+                            rows[k].append(v)
+                print(f"[record] pose {p + 1}/{len(poses)}  static "
+                      f"{sum(rows['h_ok'][-2 * len(ff_modes):])}/{2 * len(ff_modes)}")
+        except (RuntimeError, TimeoutError) as e:
+            abort_reason = str(e)
+            print(f"\n[record] ABORT: {abort_reason}")
+        log = {k: np.array(v) for k, v in rows.items()}
+        log.update(kp=self.kp.copy(), kd=self.kd.copy(),
+                   schema_version=np.array(2), joint_names=np.array(JOINT_NAMES),
+                   complete=np.array(not abort_reason and len(rows["h_q"])
+                                     == 2 * len(ff_modes) * len(poses)),
+                   abort_reason=np.array(abort_reason))
+        return log
 
     def run_sweep(self, poses, approach_delta=0.1, ramp_s=3.0, **hold_kw):
         """Bidirectional static sweep. Returns a log dict (see LOG_KEYS/META)."""
@@ -1446,7 +1590,7 @@ class _FakeProbe(GravityProbe):
         return (np.asarray(q, float), np.asarray(dq, float),
                 np.asarray(tau, float), time.perf_counter(), True)
 
-    def _write(self, pose):
+    def _write(self, pose, tau_ff=None):
         pass
 
 
@@ -1685,6 +1829,102 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
     return 0 if ok else 1
 
 
+def record(args) -> int:
+    if args.payload is None:
+        print("--record needs --payload phone|none")
+        return 1
+    poses = plan_check(build_id_sweep(), args.approach_delta,
+                       payload=args.payload == "phone", verbose=False)
+    modes = {"both": (False, True), "off": (False,), "model": (True,)}[args.ff]
+    n = len(poses) * len(modes) * 2
+    print(f"[record] {len(poses)} poses x {len(modes)} ff modes x 2 sides = {n} holds, "
+          f"about {n * (2.0 + args.settle + args.window) / 60:.0f} min, payload "
+          f"{args.payload}")
+    from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+    input("Clear the workspace, e-stop at hand. Press Enter to start...")
+    ChannelFactoryInitialize(1, args.net)
+    probe, log = None, None
+    try:
+        probe = GravityProbe(kp=np.asarray(args.kp), kd=np.asarray(args.kd),
+                             trip_samples=args.trip_samples)
+        probe.wait_for_state()
+        q0 = probe.snapshot()[0]
+        import gravity_fit as GF
+        bad = GF.collision_check([q0], URDF_PATH)[0][0]
+        if bad:
+            print(f"[record] start pose in contact: {bad}; not started")
+            return 1
+        log = probe.run_id_sweep(poses, _ff_model(args.payload == "phone"), modes,
+                                 approach_delta=args.approach_delta,
+                                 settle_s=args.settle, window_s=args.window,
+                                 dq_tol=args.dq_tol, tau_std_tol=args.tau_std_tol)
+    except KeyboardInterrupt:
+        print("\n[record] interrupted -- returning to neutral.")
+    finally:
+        if probe is not None and probe.has_state():
+            probe.safe_return()
+    if log is not None and len(log["h_q"]):
+        log.update(payload=np.array(args.payload), label=np.array(args.record))
+        out = args.out or time.strftime(f"data/sysid_{args.record}_%Y%m%d_%H%M%S.npz")
+        save_log(out, log)
+        print(f"[record] saved {out}  ({len(log['h_q'])} holds, "
+              f"{int(log['h_ok'].sum())} static)")
+        return 0 if bool(log["complete"]) else 2
+    return 0
+
+
+class _SimProbe(GravityProbe):
+    """run_id_sweep on a simulated arm: each hold settles at the friction limit."""
+
+    def __init__(self, truth, payload_off, s_pd, s_ff, f):
+        import gravity_fit as GF
+        self.GF, self.truth, self.data = GF, truth, truth.createData()
+        self.off, self.s_pd, self.s_ff, self.f = payload_off, s_pd, s_ff, f
+        self.kp, self.kd = KP.copy(), KD.copy()
+        self._from = np.zeros(NUM_MOTORS)
+
+    def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None):
+        self._from = np.asarray(target, float)
+
+    def hold(self, pose, tau_ff=None, **kw):
+        ff = np.zeros(NUM_MOTORS) if tau_ff is None else np.asarray(tau_ff, float)
+        side = np.sign(pose - self._from)
+        q = self.GF.settle(self.truth, self.data, pose, ff, self.kp, side,
+                           self.s_pd, self.s_ff, self.f, payload_off=self.off)
+        return dict(q=q, dq=np.zeros(NUM_MOTORS), tau_est=np.zeros(NUM_MOTORS),
+                    dq_stat=0.0, tau_std=0.0, ok=True)
+
+
+def sysid_selftest(seeds=range(10)) -> int:
+    import gravity_fit as GF
+    poses = plan_check(build_id_sweep(), 0.1, verbose=False)
+    res = [GF.selftest(poses, KP, KD, JOINT_LOW, JOINT_HIGH, seed=s, verbose=(s == 0))
+           for s in seeds]
+    print(f"[sysid-selftest] {sum(res)}/{len(res)} simulated arms PASS")
+
+    # End to end: run_id_sweep -> saved logs -> --fit, on one simulated arm.
+    import tempfile
+    rng = np.random.default_rng(11)
+    nominal = GF.load_model(URDF_PATH)
+    payload = GF.payload_params(nominal, URDF_PATH)
+    truth, s_pd, s_ff, f = GF.perturbed_truth(nominal, URDF_PATH, rng)
+    paths = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for label, on in (("nophone", False), ("phone", True)):
+            probe = _SimProbe(truth, None if on else payload, s_pd, s_ff, f)
+            log = probe.run_id_sweep(poses, _ff_model(on))
+            log.update(payload=np.array("phone" if on else "none"), label=np.array(label))
+            paths.append(os.path.join(tmp, f"sysid_{label}.npz"))
+            save_log(paths[-1], log)
+        model = GF.load_model(GF.BASE_URDF)
+        holds = GF.Holds.concat([GF.holds_from_log(load_log(p)) for p in paths])
+        r = GF.fit(model, holds, payload)
+    e2e = bool(r.accepted and np.all(np.abs(r.s_ff - s_ff)[1:4] < 0.03))
+    print(f"[sysid-selftest] record -> log -> fit: {'PASS' if e2e else 'FAIL'} "
+          f"(s_ff {np.round(r.s_ff[1:4], 3)} vs true {np.round(s_ff[1:4], 3)})")
+    return 0 if all(res) and e2e else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify + calibrate arm gravity comp.")
     ap.add_argument("net", nargs="?", default="lo",
@@ -1740,6 +1980,24 @@ def main() -> int:
                     metavar=tuple(f"D{i}" for i in range(NUM_MOTORS)),
                     help="six velocity gains; raise to damp comp-OFF buzz")
     ap.add_argument("--out", default=None, help="output .npz path for collection")
+    ap.add_argument("--plan", action="store_true",
+                    help="list the --record hold poses with the collision/table check")
+    ap.add_argument("--record", metavar="LABEL",
+                    help="collect holds for --fit (e.g. nophone / phone) -> "
+                         "data/sysid_<LABEL>_<time>.npz")
+    ap.add_argument("--payload", choices=("phone", "none"),
+                    help="with --record: is the phone mounted")
+    ap.add_argument("--ff", choices=("both", "off", "model"), default="both",
+                    help="with --record: holds without / with model feedforward")
+    ap.add_argument("--fit", nargs="+", metavar="NPZ",
+                    help="offline: fit link masses, friction and torque scales from "
+                         "--record logs (with and without the phone)")
+    ap.add_argument("--write", action="store_true",
+                    help="with --fit: write the calibrated URDF and tau_cmd_scale.json")
+    ap.add_argument("--fit-bias", action="store_true",
+                    help="with --fit: also fit a constant torque offset per joint")
+    ap.add_argument("--sysid-selftest", action="store_true",
+                    help="offline: --record/--fit on simulated arms with random errors")
     args = ap.parse_args()
 
     if args.reg < 0:
@@ -1758,6 +2016,15 @@ def main() -> int:
                              ("--selftest", args.selftest)) if on]
     if len(modes) > 1:
         ap.error(f"{', '.join(modes)} are separate modes; pick one")
+    if args.fit:
+        return run_fit(args.fit, write=args.write, fit_bias=args.fit_bias)
+    if args.sysid_selftest:
+        return sysid_selftest()
+    if args.plan:
+        plan_check(build_id_sweep(), args.approach_delta)
+        return 0
+    if args.record:
+        return record(args)
     if args.fit_scale:
         return fit_scale(args.fit_scale)
     if args.compare:

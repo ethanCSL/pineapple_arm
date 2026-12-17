@@ -19,7 +19,11 @@ CALIB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "model", "gravity_calib.json")
 TAU_CMD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "model", "tau_cmd_scale.json")
-GRAV_MODEL = pinocchio.buildModelFromUrdf(arm_ik.URDF_FILENAME)
+# verify_gravity.py --fit --write saves the calibrated model; it replaces the CAD one.
+CALIBRATED_URDF = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "model", "robot_iphumi17_calibrated.urdf")
+GRAV_URDF = CALIBRATED_URDF if os.path.isfile(CALIBRATED_URDF) else arm_ik.URDF_FILENAME
+GRAV_MODEL = pinocchio.buildModelFromUrdf(GRAV_URDF)
 GRAV_DATA = GRAV_MODEL.createData()
 
 # Pinocchio body 0 is the universe; bodies 1..6 are the arm links.
@@ -67,7 +71,8 @@ def _apply_mass_scales(model, scales):
         )
 
 
-_GRAV_SCALES = load_gravity_calibration()
+print(f"[arm_ff] gravity model: {os.path.basename(GRAV_URDF)}")
+_GRAV_SCALES = None if GRAV_URDF == CALIBRATED_URDF else load_gravity_calibration()
 if _GRAV_SCALES is not None:
     _apply_mass_scales(GRAV_MODEL, _GRAV_SCALES)
     print("[arm_ff] gravity compensation using calibrated link mass scales: "

@@ -19,8 +19,8 @@ import arm_ik
 NUM_ARM_DOF = arm_ik.NUM_ARM_DOF  # 6
 
 # Joint limits [rad] from the MJCF.
-JOINT_LOW = np.array([-1.5708, 0.0, -3.1416, -1.5708, -1.5708, -1.5708])
-JOINT_HIGH = np.array([1.5708, 3.1416, 0.0, 1.7453, 1.5708, 1.5708])
+JOINT_LOW = arm_ik.IK_MODEL.lowerPositionLimit[:arm_ik.NUM_ARM_DOF].copy()
+JOINT_HIGH = arm_ik.IK_MODEL.upperPositionLimit[:arm_ik.NUM_ARM_DOF].copy()
 JOINT_MARGIN = 0.05
 
 # Leave feedback headroom when validating a reference.

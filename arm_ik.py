@@ -9,7 +9,7 @@ import numpy as np
 import pinocchio
 from numpy.linalg import norm, solve
 
-URDF_FILENAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "robot.urdf")
+URDF_FILENAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "robot_iphumi17.urdf")
 IK_MODEL = pinocchio.buildModelFromUrdf(URDF_FILENAME)
 IK_DATA = IK_MODEL.createData()
 
