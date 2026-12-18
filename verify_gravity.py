@@ -50,7 +50,7 @@ KD = np.array([0.5, 1.0, 1.0, 0.5, 0.5, 0.5])
 MOTOR_TAU_LIMIT = np.array([27.0, 27.0, 27.0, 7.0, 7.0, 7.0])
 SAFETY_TAU = 0.90 * MOTOR_TAU_LIMIT
 FF_LIMIT = 0.6 * MOTOR_TAU_LIMIT  # cap on the --record feedforward
-RAMP_SPEED = 0.5  # rad/s, fastest joint during --record moves
+RAMP_SPEED = 0.3  # rad/s, fastest joint on average during --record moves (min-jerk peak 1.9x)
 DQ_LIMIT = np.array([30.0, 10.0, 10.0, 30.0, 30.0, 30.0])  # rad/s abort ceiling
 
 # Bodies 0..5 of the pinocchio model are the six arm links; the gravity-relevant
@@ -114,7 +114,9 @@ TORQUE_FRACTION = 0.65   # nominal gravity + PAYLOAD_ALLOWANCE, of MOTOR_TAU_LIM
 PAYLOAD_ALLOWANCE = 0.2  # kg at the TCP
 APPROACH = 0.04          # rad, each hold is approached from pose -+ APPROACH
 CREEP_S = 1.0            # s, approach offset -> hold pose
-MIN_MOVE_S = 1.0
+MIN_MOVE_S = 1.5
+REST_SPEED = 0.15  # rad/s, moves between the rest pose and the hub
+REST_MOVE_S = 4.0
 PATH_STEP = 0.05         # rad between path check points
 HUB = CENTER             # start, detour and return pose of the tour
 # Joint box of the samples: fore_arm below the old +42.6 deg stop, wrist +-1.2 rad,
@@ -125,8 +127,12 @@ SAMPLE_WRIST_ABS = 1.2
 PLAN_FILE = "data/sysid_plan.json"
 
 
-def _move_s(a, b):
-    return max(MIN_MOVE_S, float(np.abs(np.asarray(b) - np.asarray(a)).max()) / RAMP_SPEED)
+def _move_s(a, b, speed=RAMP_SPEED, min_s=MIN_MOVE_S):
+    return max(min_s, float(np.abs(np.asarray(b) - np.asarray(a)).max()) / speed)
+
+
+def _rest_s(a, b):
+    return _move_s(a, b, REST_SPEED, REST_MOVE_S)
 
 
 class _Planner:
@@ -322,7 +328,7 @@ def load_plan(path=PLAN_FILE):
 
 def plan_duration(plan, modes, settle, window, q0=None):
     steps = tour_steps(plan["way"], modes)
-    t = _move_s(np.zeros(NUM_MOTORS) if q0 is None else q0, HUB) * 2  # rest <-> hub
+    t = _rest_s(np.zeros(NUM_MOTORS) if q0 is None else q0, HUB) * 2  # rest <-> hub
     for s in steps:
         t += s[2] if s[0] in ("move", "creep") else settle + window
     return t
@@ -627,9 +633,9 @@ class GravityProbe:
             why = (planner.path_problem(q, HUB, allow=allow, base=False, table=0.0)
                    or planner.path_problem(HUB, rest, allow=allow, base=False, table=0.0))
             if not why:
-                self.ramp_to(HUB, duration=_move_s(q, HUB), watchdog=False,
+                self.ramp_to(HUB, duration=_rest_s(q, HUB), watchdog=False,
                              tau_ff=ff_fn(HUB), smooth=True)
-                self.ramp_to(rest, duration=_move_s(HUB, rest), watchdog=False,
+                self.ramp_to(rest, duration=_rest_s(HUB, rest), watchdog=False,
                              tau_ff=ff_fn(rest), smooth=True)
                 return
             print(f"[record] the way back fails the check ({why})")
@@ -2115,8 +2121,8 @@ def record(args) -> int:
             print(f"[record] the move to the hub fails the check: {why or 'hub'}; not started")
             return 1
         input(f"Clear the workspace, e-stop at hand. Enter moves the arm to the hub "
-              f"{np.array2string(np.round(HUB, 2))} ({_move_s(rest, HUB):.0f} s)...")
-        probe.ramp_to(HUB, duration=_move_s(rest, HUB), tau_ff=ff_fn(HUB), smooth=True)
+              f"{np.array2string(np.round(HUB, 2))} ({_rest_s(rest, HUB):.0f} s)...")
+        probe.ramp_to(HUB, duration=_rest_s(rest, HUB), tau_ff=ff_fn(HUB), smooth=True)
         input("At the hub. Enter starts the holds (Ctrl+C returns to the rest pose)...")
         log = probe.run_plan(steps, ff_fn, settle_s=args.settle, window_s=args.window,
                              dq_tol=args.dq_tol, tau_std_tol=args.tau_std_tol)
