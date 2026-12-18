@@ -49,6 +49,7 @@ KD = np.array([0.5, 1.0, 1.0, 0.5, 0.5, 0.5])
 MOTOR_TAU_LIMIT = np.array([27.0, 27.0, 27.0, 7.0, 7.0, 7.0])
 SAFETY_TAU = 0.90 * MOTOR_TAU_LIMIT
 FF_LIMIT = 0.6 * MOTOR_TAU_LIMIT  # cap on the --record feedforward
+RAMP_SPEED = 0.5  # rad/s, fastest joint during --record moves
 DQ_LIMIT = np.array([30.0, 10.0, 10.0, 30.0, 30.0, 30.0])  # rad/s abort ceiling
 
 # Bodies 0..5 of the pinocchio model are the six arm links; the gravity-relevant
@@ -390,7 +391,8 @@ class GravityProbe:
             raise RuntimeError(self._violation_str(j, qk, dqk, tauk)
                                + f" ({self.trip_samples} consec)")
 
-    def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None):
+    def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None,
+                smooth=False):
         """Smoothly PD-interpolate from the current measured pose to ``target``.
 
         The feedforward blends from the last one sent to ``tau_ff`` (default 0).
@@ -409,6 +411,8 @@ class GravityProbe:
             if watchdog:
                 self._watchdog(qk, dqk, tauk, arrival, valid)
             phase = (k + 1) / steps
+            if smooth:  # min-jerk timing: zero velocity at both ends
+                phase = phase ** 3 * (10 - 15 * phase + 6 * phase ** 2)
             self._last_ff = ff0 * (1 - phase) + ff1 * phase
             self._write(start * (1 - phase) + target * phase, self._last_ff)
             sleep = dt - (time.perf_counter() - step_start)
@@ -485,7 +489,9 @@ class GravityProbe:
                     for side in (+1.0, -1.0):
                         start = np.clip(pose - side * approach_delta,
                                         JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
-                        self.ramp_to(start, duration=ramp_s, tau_ff=ff)
+                        dist = np.abs(start - self.snapshot()[0]).max()
+                        self.ramp_to(start, duration=max(ramp_s, dist / RAMP_SPEED),
+                                     tau_ff=ff, smooth=True)
                         h = self.hold(pose, ff, **hold_kw)
                         for k, v in (("h_q", h["q"]), ("h_dq", h["dq"]), ("h_q_des", pose),
                                      ("h_tau_ff", ff), ("h_tau_est", h["tau_est"]),
@@ -1937,8 +1943,13 @@ def record(args) -> int:
                        payload=args.payload == "phone", verbose=False)
     modes = {"both": (False, True), "off": (False,), "model": (True,)}[args.ff]
     n = len(poses) * len(modes) * 2
+    prev, move = np.zeros(NUM_MOTORS), 0.0
+    for pose in poses:
+        for _ in range(len(modes) * 2):  # alternating approach sides
+            move += max(2.0, (np.abs(pose - prev).max() + args.approach_delta) / RAMP_SPEED)
+            prev = pose
     print(f"[record] {len(poses)} poses x {len(modes)} ff modes x 2 sides = {n} holds, "
-          f"about {n * (2.0 + args.settle + args.window) / 60:.0f} min, payload "
+          f"about {(move + n * (args.settle + args.window)) / 60:.0f} min, payload "
           f"{args.payload}")
     from unitree_sdk2py.core.channel import ChannelFactoryInitialize
     input("Clear the workspace, e-stop at hand. Press Enter to start...")
@@ -1983,8 +1994,12 @@ class _SimProbe(GravityProbe):
         self.kp, self.kd = KP.copy(), KD.copy()
         self._from = np.zeros(NUM_MOTORS)
 
-    def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None):
+    def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None,
+                smooth=False):
         self._from = np.asarray(target, float)
+
+    def snapshot(self):
+        return (self._from.copy(), np.zeros(NUM_MOTORS), np.zeros(NUM_MOTORS), 0.0, True)
 
     def hold(self, pose, tau_ff=None, **kw):
         ff = np.zeros(NUM_MOTORS) if tau_ff is None else np.asarray(tau_ff, float)
