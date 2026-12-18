@@ -458,6 +458,7 @@ class GravityProbe:
             raise ValueError(f"refusing to publish non-finite command: q={q_des} tau={tau_ff}")
         q_des = np.clip(q_des, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
         tau_ff = np.clip(tau_ff, -FF_LIMIT, FF_LIMIT)
+        self._last_cmd = q_des
         for i in range(NUM_MOTORS):
             self.low_cmd.motor_cmd[i].q = float(q_des[i])
             self.low_cmd.motor_cmd[i].kp = float(self.kp[i])
@@ -502,15 +503,18 @@ class GravityProbe:
                                + f" ({self.trip_samples} consec)")
 
     def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None,
-                smooth=False):
+                smooth=False, from_cmd=False):
         """Smoothly PD-interpolate from the current measured pose to ``target``.
 
         The feedforward blends from the last one sent to ``tau_ff`` (default 0).
         ``watchdog=False`` disables the safety check (used by ``safe_return`` so an
-        abort can always bring the arm down).
+        abort can always bring the arm down). ``from_cmd`` starts from the last
+        commanded pose instead: starting from a sagging arm's measured pose drops
+        the PD target by the sag.
         """
         self._reset_trips()
-        start = self.snapshot()[0]
+        last = getattr(self, "_last_cmd", None)
+        start = last.copy() if from_cmd and last is not None else self.snapshot()[0]
         target = np.asarray(target, float)
         ff0 = getattr(self, "_last_ff", np.zeros(NUM_MOTORS))
         ff1 = np.zeros(NUM_MOTORS) if tau_ff is None else np.asarray(tau_ff, float)
@@ -600,9 +604,11 @@ class GravityProbe:
         try:
             for k, s in enumerate(steps):
                 if s[0] == "move":
-                    self.ramp_to(s[1], duration=s[2], tau_ff=ff_fn(s[1]), smooth=True)
+                    self.ramp_to(s[1], duration=s[2], tau_ff=ff_fn(s[1]), smooth=True,
+                                 from_cmd=True)
                 elif s[0] == "creep":
-                    self.ramp_to(s[1], duration=s[2], tau_ff=nxt[k], smooth=True)
+                    self.ramp_to(s[1], duration=s[2], tau_ff=nxt[k], smooth=True,
+                                 from_cmd=True)
                 else:
                     _, pose, side, ff_on = s
                     ff = ff_fn(pose) if ff_on else np.zeros(NUM_MOTORS)
@@ -630,14 +636,15 @@ class GravityProbe:
         """Back to ``rest`` via the hub, with feedforward, if that path is clear;
         otherwise damping until Enter. Never raises."""
         try:
-            q = self.snapshot()[0]
+            last = getattr(self, "_last_cmd", None)
+            q = last if last is not None else self.snapshot()[0]
             why = (planner.path_problem(q, HUB, allow=allow, base=False, table=0.0)
                    or planner.path_problem(HUB, rest, allow=allow, base=False, table=0.0))
             if not why:
                 self.ramp_to(HUB, duration=_rest_s(q, HUB), watchdog=False,
-                             tau_ff=ff_fn(HUB), smooth=True)
+                             tau_ff=ff_fn(HUB), smooth=True, from_cmd=True)
                 self.ramp_to(rest, duration=_rest_s(HUB, rest), watchdog=False,
-                             tau_ff=ff_fn(rest), smooth=True)
+                             tau_ff=ff_fn(rest), smooth=True, from_cmd=True)
                 return
             print(f"[record] the way back fails the check ({why})")
         except Exception as e:  # never let recovery raise
@@ -2153,7 +2160,7 @@ class _SimProbe(GravityProbe):
         self._from = np.zeros(NUM_MOTORS)
 
     def ramp_to(self, target, duration=3.0, dt=DT, watchdog=True, tau_ff=None,
-                smooth=False):
+                smooth=False, from_cmd=False):
         self._from = np.asarray(target, float)
 
     def snapshot(self):
