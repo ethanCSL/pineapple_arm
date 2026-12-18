@@ -119,9 +119,12 @@ REST_SPEED = 0.15  # rad/s, peak, moves between the rest pose and the hub
 REST_MOVE_S = 4.0
 PATH_STEP = 0.05         # rad between path check points
 HUB = CENTER             # start, detour and return pose of the tour
-# Joint box of the samples: fore_arm below the old +42.6 deg stop, wrist +-1.2 rad,
-# arm_joint fixed (it carries no gravity).
+# Joint box of the samples: arm_base not lying back, upper_arm open from the first
+# link, fore_arm below the old +42.6 deg stop, wrist +-1.2 rad, arm_joint fixed (it
+# carries no gravity).
 SAMPLE_MARGIN = 0.15
+SAMPLE_SHOULDER_MIN = 0.5
+SAMPLE_ELBOW_MAX = -0.5
 SAMPLE_FORE_MAX = 0.65
 SAMPLE_WRIST_ABS = 1.2
 PLAN_FILE = "data/sysid_plan.json"
@@ -193,10 +196,10 @@ def _offset(pose, side):
 
 def _candidates(pl, rng, n, box):
     lo = np.maximum(JOINT_LOW + SAMPLE_MARGIN,
-                    np.r_[-np.inf, -np.inf, -np.inf, -np.inf, -SAMPLE_WRIST_ABS,
+                    np.r_[-np.inf, SAMPLE_SHOULDER_MIN, -np.inf, -np.inf, -SAMPLE_WRIST_ABS,
                           -SAMPLE_WRIST_ABS])
     hi = np.minimum(JOINT_HIGH - SAMPLE_MARGIN,
-                    np.r_[np.inf, np.inf, np.inf, SAMPLE_FORE_MAX, SAMPLE_WRIST_ABS,
+                    np.r_[np.inf, np.inf, SAMPLE_ELBOW_MAX, SAMPLE_FORE_MAX, SAMPLE_WRIST_ABS,
                           SAMPLE_WRIST_ABS])
     out = []
     for q in rng.uniform(lo, hi, (n, NUM_MOTORS)):
