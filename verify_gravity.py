@@ -9,6 +9,7 @@ gravity compensation disabled.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import threading
@@ -102,127 +103,229 @@ def build_pose_sweep(density: int = 1) -> np.ndarray:
 TABLE_Z = 0.192735 - 0.055
 
 
-def build_id_sweep():
-    """Hold poses for --record: the gravity sweep plus wrist poses that move the
-    phone around the 5dof and gripper_case axes."""
-    poses = list(build_pose_sweep())
-    for v in (-1.0, 1.0):
-        p = CENTER.copy(); p[5] = v; poses.append(p)
-    for combo in ([0.0, 1.2, -0.4, 0.6, 0.4, 0.8],
-                  [0.0, 0.4, -1.2, -0.3, -0.4, -0.8],
-                  [0.0, 1.0, -1.0, 0.6, 0.0, 0.0],
-                  [0.0, 0.6, -0.6, 0.0, 0.8, 1.0],
-                  [0.0, 0.9, -1.3, 0.5, -0.8, -1.0]):
-        poses.append(np.array(combo))
-    P = np.clip(np.array(poses, float), JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
-    return P
-
-
-# Sampling bounds for --record poses: joint range minus a margin, fore_arm below the
-# +42.6 deg hardware stop seen on 2026-12-16, arm_joint fixed (it carries no gravity).
+# --record pose planning. Hold poses are sampled in two TCP boxes (x, y in the base
+# frame, z above the table): the normal one and the extended arm, where arm_base and
+# upper_arm see their largest gravity torques.
+TCP_BOX = ((-0.10, -0.35, 0.05), (0.45, 0.35, 0.60))
+TCP_BOX_EXT = ((0.45, -0.35, 0.05), (0.75, 0.35, 0.60))
+TABLE_CLEAR = 0.04       # m, every arm box above the table plane
+BASE_CLEAR = 0.06        # m, wrist, gripper and phone boxes to the base boxes
+TORQUE_FRACTION = 0.65   # nominal gravity + PAYLOAD_ALLOWANCE, of MOTOR_TAU_LIMIT
+PAYLOAD_ALLOWANCE = 0.2  # kg at the TCP
+APPROACH = 0.04          # rad, each hold is approached from pose -+ APPROACH
+CREEP_S = 1.0            # s, approach offset -> hold pose
+MIN_MOVE_S = 1.0
+PATH_STEP = 0.05         # rad between path check points
+HUB = CENTER             # start, detour and return pose of the tour
+# Joint box of the samples: fore_arm below the old +42.6 deg stop, wrist +-1.2 rad,
+# arm_joint fixed (it carries no gravity).
 SAMPLE_MARGIN = 0.15
 SAMPLE_FORE_MAX = 0.65
-SAMPLE_SHOULDER_MAX = 1.75  # arm_base: at most ~10 deg past vertical
-SAMPLE_WRIST_ABS = 1.2      # 5dof / gripper_case
-SAMPLE_TABLE_CLEAR = 0.02  # m above the table plane
-SAMPLE_MAX_SAG = np.radians(15.0)
+SAMPLE_WRIST_ABS = 1.2
+PLAN_FILE = "data/sysid_plan.json"
 
 
-def sample_id_poses(n=24, seed=0, n_cand=1500, delta=0.1):
-    """``n`` hold poses picked greedily for information on the gravity parameters.
+def _move_s(a, b):
+    return max(MIN_MOVE_S, float(np.abs(np.asarray(b) - np.asarray(a)).max()) / RAMP_SPEED)
 
-    Candidates are uniform in the joint box, collision-free with their approach
-    poses, above the table, and sag less than SAMPLE_MAX_SAG under PD alone. The
-    pick maximizes log det of the prior-scaled gravity information; the result is
-    ordered nearest-neighbour from CENTER to keep the moves short.
-    """
-    import gravity_fit as GF
-    rng = np.random.default_rng(seed)
-    model = GF.load_model(URDF_PATH)
-    data = model.createData()
-    lo = JOINT_LOW + SAMPLE_MARGIN
-    w = SAMPLE_WRIST_ABS
-    lo = np.maximum(lo, np.r_[-np.inf, -np.inf, -np.inf, -np.inf, -w, -w])
+
+class _Planner:
+    """Clearance, workspace and torque checks of --record poses and paths."""
+
+    def __init__(self):
+        import gravity_fit as GF
+        self.GF = GF
+        self.clear = GF.Clearance(URDF_PATH)
+        self.model = GF.load_model(URDF_PATH)
+        self.data = self.model.createData()
+        self.tcp = self.model.getFrameId("tcp")
+
+    def tcp_pos(self, q6):
+        import pinocchio as pin
+        pin.framesForwardKinematics(self.model, self.data, self.GF.full_q(self.model, q6))
+        return self.data.oMf[self.tcp].translation.copy()
+
+    def in_box(self, q6, box):
+        p = self.tcp_pos(q6) - np.r_[0.0, 0.0, TABLE_Z]
+        return bool(np.all(p >= box[0]) and np.all(p <= box[1]))
+
+    def torque_ok(self, q6):
+        import pinocchio as pin
+        q = self.GF.full_q(self.model, q6)
+        g = self.GF.gravity(self.model, self.data, q6)
+        J = pin.computeFrameJacobian(self.model, self.data, q, self.tcp,
+                                     pin.LOCAL_WORLD_ALIGNED)[:3, :NUM_MOTORS]
+        extra = J.T @ np.r_[0.0, 0.0, -PAYLOAD_ALLOWANCE * 9.81]
+        return bool(np.all(np.abs(g) + np.abs(extra) <= TORQUE_FRACTION * MOTOR_TAU_LIMIT))
+
+    def pose_problem(self, q6, allow=(), base=True, table=TABLE_CLEAR):
+        """'' if ``q6`` is clear, else the first problem found."""
+        bad, zmin, dist = self.clear.check(q6)
+        bad = [b for b in bad if b not in allow]
+        if bad:
+            return "contact " + ", ".join(bad)
+        if zmin < TABLE_Z + table:
+            return f"{1000 * (zmin - TABLE_Z):.0f} mm above the table"
+        if base and dist < BASE_CLEAR:
+            return f"wrist {1000 * dist:.0f} mm from the base"
+        return ""
+
+    def path_problem(self, a, b, **kw):
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        n = int(np.ceil(np.abs(b - a).max() / PATH_STEP)) + 1
+        for t in np.linspace(0.0, 1.0, n + 1):
+            why = self.pose_problem(a + t * (b - a), **kw)
+            if why:
+                return why
+        return ""
+
+
+def _offset(pose, side):
+    return np.clip(pose - side * APPROACH, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+
+
+def _candidates(pl, rng, n, box):
+    lo = np.maximum(JOINT_LOW + SAMPLE_MARGIN,
+                    np.r_[-np.inf, -np.inf, -np.inf, -np.inf, -SAMPLE_WRIST_ABS,
+                          -SAMPLE_WRIST_ABS])
     hi = np.minimum(JOINT_HIGH - SAMPLE_MARGIN,
-                    np.r_[np.inf, SAMPLE_SHOULDER_MAX, np.inf, SAMPLE_FORE_MAX, w, w])
-    cand = rng.uniform(lo, hi, (n_cand, NUM_MOTORS))
-    cand[:, 0] = 0.0
-    theta0 = GF.body_params(model)[:, :GF.GRAVITY_COLS]
-    scale = np.concatenate([np.r_[max(0.3 * abs(t[0]), 0.02), np.full(3, max(abs(t[0]), 0.05) * 0.03)]
-                            for t in theta0])
-    keep, rows = [], []
-    for q in cand:
-        sag = GF.settle(model, data, q, np.zeros(NUM_MOTORS), KP, np.zeros(NUM_MOTORS),
-                        np.ones(NUM_MOTORS), np.ones(NUM_MOTORS), np.zeros(NUM_MOTORS)) - q
-        if np.abs(sag).max() > SAMPLE_MAX_SAG:
+                    np.r_[np.inf, np.inf, np.inf, SAMPLE_FORE_MAX, SAMPLE_WRIST_ABS,
+                          SAMPLE_WRIST_ABS])
+    out = []
+    for q in rng.uniform(lo, hi, (n, NUM_MOTORS)):
+        q[0] = 0.0
+        if not pl.in_box(q, box) or not pl.torque_ok(q):
             continue
-        test = [q] + [np.clip(q + s * delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05) for s in (-1, 1)]
-        res = GF.collision_check(test, URDF_PATH)
-        if any(b for b, _ in res) or min(z for _, z in res) < TABLE_Z + SAMPLE_TABLE_CLEAR:
+        # The two approach moves and the way back to the hub from either side.
+        if (pl.path_problem(_offset(q, 1), _offset(q, -1)) or pl.path_problem(q, HUB)
+                or pl.path_problem(_offset(q, 1), HUB) or pl.path_problem(_offset(q, -1), HUB)):
             continue
-        Yf = GF.regressor(model, data, q)
+        out.append(q)
+    return out
+
+
+def _gravity_rows(pl, poses):
+    """Rows of the gravity regressor in prior-sigma units (joints with gravity)."""
+    GF = pl.GF
+    theta0 = GF.body_params(pl.model)[:, :GF.GRAVITY_COLS]
+    scale = np.concatenate([np.r_[max(0.3 * abs(t[0]), 0.02),
+                                  np.full(3, max(abs(t[0]), 0.05) * 0.03)] for t in theta0])
+    rows = []
+    for q in poses:
+        Yf = GF.regressor(pl.model, pl.data, q)
         Yg = np.concatenate([Yf[:, 10 * k:10 * k + GF.GRAVITY_COLS]
                              for k in range(len(theta0))], axis=1)
-        keep.append(q)
-        rows.append(Yg[1:5] * scale / 0.05)  # joints with gravity, in prior-sigma units
-    info = np.eye(len(scale))
+        rows.append(Yg[1:5] * scale / 0.05)
+    return rows, len(scale)
+
+
+def _pick(rows, n, info):
+    """Greedy log-det choice of ``n`` rows; updates ``info`` in place."""
     chosen = []
-
-    def ordered(idx):
-        P, out, cur = [keep[i] for i in idx], [], CENTER.copy()
-        while P:
-            k = int(np.argmin([np.abs(p - cur).max() for p in P]))
-            cur = P.pop(k); out.append(cur)
-        return np.array(out)
-
-    # Add the most informative candidate until n poses survive the path check.
-    while len(chosen) < len(keep):
-        best, best_val = None, -np.inf
-        for i, R in enumerate(rows):
-            if i in chosen:
-                continue
-            val = np.linalg.slogdet(info + R.T @ R)[1]
-            if val > best_val:
-                best, best_val = i, val
+    for _ in range(min(n, len(rows))):
+        gain = [-np.inf if i in chosen else np.linalg.slogdet(info + R.T @ R)[1]
+                for i, R in enumerate(rows)]
+        best = int(np.argmax(gain))
         chosen.append(best)
         info += rows[best].T @ rows[best]
-        if len(chosen) >= n:
-            ok = plan_check(ordered(chosen), delta, verbose=False)
-            if len(ok) >= n:
-                return ok[:n], len(keep)
-    return plan_check(ordered(chosen), delta, verbose=False), len(keep)
+    return chosen
 
 
-def plan_check(poses, delta, payload=True, verbose=True):
-    """Collision and table check of every hold pose and its two approach poses.
+def _tour(pl, poses):
+    """Nearest-neighbour order from the hub. A move that fails the check goes via the
+    hub. Returns waypoints [(q, kind)], kind 'hub' or the index of a hold pose."""
+    left, cur, way = list(range(len(poses))), HUB.copy(), [(HUB.copy(), "hub")]
+    while left:
+        for i in sorted(left, key=lambda i: np.abs(poses[i] - cur).max()):
+            if not pl.path_problem(cur, _offset(poses[i], 1)):
+                break
+        else:
+            i = min(left, key=lambda i: np.abs(poses[i] - cur).max())
+            way.append((HUB.copy(), "hub"))
+        way.append((poses[i], i))
+        cur = poses[i]
+        left.remove(i)
+    way.append((HUB.copy(), "hub"))
+    return way
 
-    Returns the poses that pass. Needs pinocchio with coal.
-    """
-    import gravity_fit as GF
-    keep, lines = [], []
-    prev = np.zeros(NUM_MOTORS)  # the arm starts near the zero pose
-    for p, pose in enumerate(poses):
-        below, above = (np.clip(pose + s * delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
-                        for s in (-1.0, 1.0))
-        # Ramps are straight in joint space: check points along each one.
-        legs = [(prev, below), (below, pose), (pose, above), (above, pose), (pose, below)]
-        cands = [a + t * (b - a) for a, b in legs for t in np.linspace(0, 1, 8)]
-        res = GF.collision_check(cands, URDF_PATH)
-        bad = sorted(set(sum([b for b, _ in res], [])))
-        if not payload:
-            bad = [b for b in bad if "phone_link" not in b]
-        low = 1000 * (min(z for _, z in res) - TABLE_Z)
-        note = f"lowest {low:+5.0f} mm vs table plane" + ("  BELOW" if low < 10 else "")
-        lines.append(f"  {p:2d}: {np.array2string(np.round(pose, 3))}  {note}  "
-                     + ("ok" if not bad else "DROP " + "; ".join(bad)))
-        if not bad:
-            keep.append(pose)
-            prev = pose
+
+def tour_steps(way, modes):
+    """Commands of the run after the hub: ('move' | 'creep', q, s) and
+    ('hold', q, side, ff_on)."""
+    steps, cur = [], HUB.copy()
+    for q, kind in way:
+        q = np.asarray(q, float)
+        if kind == "hub":
+            if np.abs(q - cur).max() > 1e-9:
+                steps.append(("move", q, _move_s(cur, q)))
+            cur = q
+            continue
+        for ff_on in modes:
+            for side in (1.0, -1.0):
+                start = _offset(q, side)
+                steps.append(("move", start, _move_s(cur, start)))
+                steps.append(("creep", q, CREEP_S))
+                steps.append(("hold", q, side, ff_on))
+                cur = q
+    return steps
+
+
+def make_plan(n=24, n_ext=8, seed=0, n_cand=3000, verbose=True):
+    """Sample, choose and order the --record hold poses; every commanded move of the
+    run (both ff modes) is checked."""
+    pl = _Planner()
+    rng = np.random.default_rng(seed)
+    cand = _candidates(pl, rng, n_cand, TCP_BOX)
+    ext = _candidates(pl, rng, n_cand, TCP_BOX_EXT) if n_ext else []
+    if len(cand) < n or len(ext) < n_ext:
+        raise RuntimeError(f"only {len(cand)} / {len(ext)} safe candidates; relax the limits")
+    rows, dim = _gravity_rows(pl, cand + ext)
+    info = np.eye(dim)
+    pick = _pick(rows[:len(cand)], n, info)
+    pick_ext = _pick(rows[len(cand):], n_ext, info)
+    poses = [cand[i] for i in pick] + [ext[i] for i in pick_ext]
+    is_ext = [False] * len(pick) + [True] * len(pick_ext)
+    way = _tour(pl, poses)
+    cur = HUB.copy()
+    for step in tour_steps(way, (False, True)):
+        if step[0] in ("move", "creep"):
+            why = pl.path_problem(cur, step[1])
+            if why:
+                raise RuntimeError(f"planned move fails the check: {why}")
+            cur = step[1]
+    plan = dict(seed=seed, n_candidates=[len(cand), len(ext)],
+                poses=[p.tolist() for p in poses], extended=is_ext,
+                way=[[q.tolist(), k] for q, k in way], hub=HUB.tolist(),
+                approach=APPROACH, tcp_box=TCP_BOX, tcp_box_ext=TCP_BOX_EXT)
     if verbose:
-        print("\n".join(lines))
-        print(f"[plan] {len(keep)}/{len(poses)} poses pass the self-collision check. "
-              "BELOW = under the table plane: only safe past the open table edge.")
-    return np.array(keep)
+        print(f"[plan] {len(cand)} + {len(ext)} safe candidates (seed {seed}); "
+              f"{len(pick)} poses + {len(pick_ext)} extended")
+        for k, (q, kind) in enumerate(way):
+            if kind == "hub":
+                print(f"  -- hub {np.array2string(np.round(q, 2))}")
+                continue
+            p = pl.tcp_pos(q) - np.r_[0, 0, TABLE_Z]
+            _, zmin, dist = pl.clear.check(q)
+            print(f"  {kind:2d}{'E' if is_ext[kind] else ' '} {np.array2string(np.round(q, 2))}"
+                  f"  tcp ({p[0]:+.2f}, {p[1]:+.2f}, {p[2]:+.2f}) m"
+                  f"  table +{1000 * (zmin - TABLE_Z):.0f} mm  base {1000 * dist:.0f} mm")
+    return plan
+
+
+def load_plan(path=PLAN_FILE):
+    with open(path) as f:
+        p = json.load(f)
+    if not np.allclose(p["hub"], HUB) or p["approach"] != APPROACH:
+        raise RuntimeError(f"{path} was planned with other settings; run --plan again")
+    return p
+
+
+def plan_duration(plan, modes, settle, window, q0=None):
+    steps = tour_steps(plan["way"], modes)
+    t = _move_s(np.zeros(NUM_MOTORS) if q0 is None else q0, HUB) * 2  # rest <-> hub
+    for s in steps:
+        t += s[2] if s[0] in ("move", "creep") else settle + window
+    return t
 
 
 def _ff_model(payload):
@@ -473,43 +576,81 @@ class GravityProbe:
         return dict(q=qs.mean(0), dq=dqs.mean(0), tau_est=taus.mean(0),
                     dq_stat=dq_stat, tau_std=tau_std, ok=bool(static_ok))
 
-    def run_id_sweep(self, poses, ff_fn, ff_modes=(False, True), approach_delta=0.1,
-                     ramp_s=2.0, **hold_kw):
-        """Holds for gravity_fit: per pose and ff mode, approach from below then above.
+    def run_plan(self, steps, ff_fn, **hold_kw):
+        """Run tour_steps from the hub; holds log for gravity_fit.
 
-        ``ff_fn(q_des)`` is the model gravity sent raw as motor_cmd.tau on ff holds.
+        ``ff_fn(q_des)`` is the model gravity sent raw as motor_cmd.tau. Moves carry
+        it; a hold with ff_on False sends none.
         """
         rows = {k: [] for k in ("h_q", "h_dq", "h_q_des", "h_tau_ff", "h_tau_est",
                                 "h_side", "h_ok", "h_ff_on", "h_tau_std")}
-        abort_reason = ""
+        abort_reason, n_hold = "", sum(s[0] == "hold" for s in steps)
+        nxt = {}  # hold feedforward for the creep before it
+        for k, s in enumerate(steps):
+            if s[0] == "creep":
+                h = steps[k + 1]
+                nxt[k] = ff_fn(h[1]) if h[3] else np.zeros(NUM_MOTORS)
         try:
-            for p, pose in enumerate(poses):
-                for ff_on in ff_modes:
+            for k, s in enumerate(steps):
+                if s[0] == "move":
+                    self.ramp_to(s[1], duration=s[2], tau_ff=ff_fn(s[1]), smooth=True)
+                elif s[0] == "creep":
+                    self.ramp_to(s[1], duration=s[2], tau_ff=nxt[k], smooth=True)
+                else:
+                    _, pose, side, ff_on = s
                     ff = ff_fn(pose) if ff_on else np.zeros(NUM_MOTORS)
-                    for side in (+1.0, -1.0):
-                        start = np.clip(pose - side * approach_delta,
-                                        JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
-                        dist = np.abs(start - self.snapshot()[0]).max()
-                        self.ramp_to(start, duration=max(ramp_s, dist / RAMP_SPEED),
-                                     tau_ff=ff, smooth=True)
-                        h = self.hold(pose, ff, **hold_kw)
-                        for k, v in (("h_q", h["q"]), ("h_dq", h["dq"]), ("h_q_des", pose),
-                                     ("h_tau_ff", ff), ("h_tau_est", h["tau_est"]),
-                                     ("h_side", side), ("h_ok", h["ok"]),
-                                     ("h_ff_on", ff_on), ("h_tau_std", h["tau_std"])):
-                            rows[k].append(v)
-                print(f"[record] pose {p + 1}/{len(poses)}  static "
-                      f"{sum(rows['h_ok'][-2 * len(ff_modes):])}/{2 * len(ff_modes)}")
+                    self._side = side
+                    h = self.hold(pose, ff, **hold_kw)
+                    for key, v in (("h_q", h["q"]), ("h_dq", h["dq"]), ("h_q_des", pose),
+                                   ("h_tau_ff", ff), ("h_tau_est", h["tau_est"]),
+                                   ("h_side", side), ("h_ok", h["ok"]),
+                                   ("h_ff_on", ff_on), ("h_tau_std", h["tau_std"])):
+                        rows[key].append(v)
+                    if side < 0:
+                        print(f"[record] hold {len(rows['h_q'])}/{n_hold}  "
+                              f"static {sum(rows['h_ok'][-2:])}/2")
         except (RuntimeError, TimeoutError) as e:
             abort_reason = str(e)
             print(f"\n[record] ABORT: {abort_reason}")
         log = {k: np.array(v) for k, v in rows.items()}
         log.update(kp=self.kp.copy(), kd=self.kd.copy(),
                    schema_version=np.array(2), joint_names=np.array(JOINT_NAMES),
-                   complete=np.array(not abort_reason and len(rows["h_q"])
-                                     == 2 * len(ff_modes) * len(poses)),
+                   complete=np.array(not abort_reason and len(rows["h_q"]) == n_hold),
                    abort_reason=np.array(abort_reason))
         return log
+
+    def checked_return(self, planner, rest, ff_fn, allow=()):
+        """Back to ``rest`` via the hub, with feedforward, if that path is clear;
+        otherwise damping until Enter. Never raises."""
+        try:
+            q = self.snapshot()[0]
+            why = (planner.path_problem(q, HUB, allow=allow, base=False, table=0.0)
+                   or planner.path_problem(HUB, rest, allow=allow, base=False, table=0.0))
+            if not why:
+                self.ramp_to(HUB, duration=_move_s(q, HUB), watchdog=False,
+                             tau_ff=ff_fn(HUB), smooth=True)
+                self.ramp_to(rest, duration=_move_s(HUB, rest), watchdog=False,
+                             tau_ff=ff_fn(rest), smooth=True)
+                return
+            print(f"[record] the way back fails the check ({why})")
+        except Exception as e:  # never let recovery raise
+            print(f"[record] return error: {e}")
+        self.damp()
+
+    def damp(self, dt=DT):
+        """kp 0, no feedforward, run kd: the arm sinks slowly. Enter releases it."""
+        print("[record] DAMPING: support the arm, then press Enter to release it.")
+        done = threading.Event()
+        threading.Thread(target=lambda: (input(), done.set()), daemon=True).start()
+        self.kp = np.zeros(NUM_MOTORS)
+        try:
+            while not done.is_set():
+                self._write(self.snapshot()[0], np.zeros(NUM_MOTORS))
+                time.sleep(dt)
+        except KeyboardInterrupt:
+            pass
+        self.kd = np.zeros(NUM_MOTORS)
+        self._write(self.snapshot()[0], np.zeros(NUM_MOTORS))
 
     def run_sweep(self, poses, approach_delta=0.1, ramp_s=3.0, **hold_kw):
         """Bidirectional static sweep. Returns a log dict (see LOG_KEYS/META)."""
@@ -1915,14 +2056,6 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
     return 0 if ok else 1
 
 
-def id_poses(args):
-    if args.poses == "grid":
-        return build_id_sweep()
-    poses, n_ok = sample_id_poses(args.n_poses, args.seed, delta=args.approach_delta)
-    print(f"[plan] sampled {len(poses)} of {n_ok} valid candidates (seed {args.seed})")
-    return poses
-
-
 def _print_sag(poses):
     """Predicted PD-only sag per pose (deg), from the nominal model."""
     import gravity_fit as GF
@@ -1931,60 +2064,67 @@ def _print_sag(poses):
     sag = np.array([GF.settle(model, data, q, np.zeros(NUM_MOTORS), KP, np.zeros(NUM_MOTORS),
                               np.ones(NUM_MOTORS), np.ones(NUM_MOTORS), np.zeros(NUM_MOTORS)) - q
                     for q in poses])
-    print("[plan] predicted sag with feedforward off, max over poses [deg]: "
+    print("[plan] predicted sag with feedforward off (--ff both), max over poses [deg]: "
           + np.array2string(np.round(np.degrees(np.abs(sag).max(0)), 1)))
+
+
+def plan_cmd(args) -> int:
+    plan = make_plan(args.n_poses, args.n_ext, args.seed)
+    os.makedirs(os.path.dirname(PLAN_FILE), exist_ok=True)
+    with open(PLAN_FILE, "w") as f:
+        json.dump(plan, f)
+    _print_sag(np.array(plan["poses"]))
+    for name, modes in (("model", (True,)), ("both", (False, True))):
+        print(f"[plan] --ff {name}: about "
+              f"{plan_duration(plan, modes, args.settle, args.window) / 60:.1f} min")
+    print(f"[plan] saved {PLAN_FILE}")
+    return 0
 
 
 def record(args) -> int:
     if args.payload is None:
         print("--record needs --payload phone|none")
         return 1
-    poses = plan_check(id_poses(args), args.approach_delta,
-                       payload=args.payload == "phone", verbose=False)
+    try:
+        plan = load_plan()
+    except (OSError, RuntimeError) as e:
+        print(f"[record] {e}; run --plan first")
+        return 1
     modes = {"both": (False, True), "off": (False,), "model": (True,)}[args.ff]
-    n = len(poses) * len(modes) * 2
-    prev, move = np.zeros(NUM_MOTORS), 0.0
-    for pose in poses:
-        for _ in range(len(modes) * 2):  # alternating approach sides
-            move += max(2.0, (np.abs(pose - prev).max() + args.approach_delta) / RAMP_SPEED)
-            prev = pose
-    print(f"[record] {len(poses)} poses x {len(modes)} ff modes x 2 sides = {n} holds, "
-          f"about {(move + n * (args.settle + args.window)) / 60:.0f} min, payload "
-          f"{args.payload}")
+    steps = tour_steps(plan["way"], modes)
+    n = sum(s[0] == "hold" for s in steps)
+    print(f"[record] {len(plan['poses'])} poses ({sum(plan['extended'])} extended) x "
+          f"{len(modes)} ff modes x 2 sides = {n} holds, about "
+          f"{plan_duration(plan, modes, args.settle, args.window) / 60:.0f} min, "
+          f"payload {args.payload}")
+    planner = _Planner()
+    ff_fn = _ff_model(args.payload == "phone")
     from unitree_sdk2py.core.channel import ChannelFactoryInitialize
-    input("Clear the workspace, e-stop at hand. Press Enter to start...")
     ChannelFactoryInitialize(1, args.net)
-    probe, log = None, None
+    probe, log, rest, allow = None, None, None, ()
     try:
         probe = GravityProbe(kp=np.asarray(args.kp), kd=np.asarray(args.kd),
                              trip_samples=args.trip_samples)
         probe.wait_for_state()
-        q0 = probe.snapshot()[0]
-        import gravity_fit as GF
-        # The rest pose can overlap the conservative boxes (the arm is really
-        # there): allow those pairs, but the first move must clear them and
-        # touch nothing else.
-        first = np.clip(poses[0] - args.approach_delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
-        path = GF.collision_check([q0 + t * (first - q0) for t in np.linspace(0, 1, 30)],
-                                  URDF_PATH)
-        at_start = set(path[0][0])
-        new = sorted({p for b, _ in path for p in b} - at_start)
-        if new or path[-1][0]:
-            print(f"[record] first move from the start pose hits {new or path[-1][0]}; "
-                  "not started")
+        rest = probe.snapshot()[0]
+        # The rest pose may overlap the boxes (the arm is really there): those
+        # pairs are allowed on the way to the hub and back.
+        allow = tuple(planner.clear.check(rest)[0])
+        why = planner.path_problem(rest, HUB, allow=allow, base=False, table=0.0)
+        if why or planner.pose_problem(HUB):
+            print(f"[record] the move to the hub fails the check: {why or 'hub'}; not started")
             return 1
-        if at_start:
-            print(f"[record] start pose overlaps {sorted(at_start)} in the model; "
-                  "the first move clears it")
-        log = probe.run_id_sweep(poses, _ff_model(args.payload == "phone"), modes,
-                                 approach_delta=args.approach_delta,
-                                 settle_s=args.settle, window_s=args.window,
-                                 dq_tol=args.dq_tol, tau_std_tol=args.tau_std_tol)
+        input(f"Clear the workspace, e-stop at hand. Enter moves the arm to the hub "
+              f"{np.array2string(np.round(HUB, 2))} ({_move_s(rest, HUB):.0f} s)...")
+        probe.ramp_to(HUB, duration=_move_s(rest, HUB), tau_ff=ff_fn(HUB), smooth=True)
+        input("At the hub. Enter starts the holds (Ctrl+C returns to the rest pose)...")
+        log = probe.run_plan(steps, ff_fn, settle_s=args.settle, window_s=args.window,
+                             dq_tol=args.dq_tol, tau_std_tol=args.tau_std_tol)
     except KeyboardInterrupt:
-        print("\n[record] interrupted -- returning to neutral.")
+        print("\n[record] interrupted")
     finally:
-        if probe is not None and probe.has_state():
-            probe.safe_return()
+        if probe is not None and probe.has_state() and rest is not None:
+            probe.checked_return(planner, rest, ff_fn, allow)
     if log is not None and len(log["h_q"]):
         log.update(payload=np.array(args.payload), label=np.array(args.record))
         out = args.out or time.strftime(f"data/sysid_{args.record}_%Y%m%d_%H%M%S.npz")
@@ -1996,7 +2136,7 @@ def record(args) -> int:
 
 
 class _SimProbe(GravityProbe):
-    """run_id_sweep on a simulated arm: each hold settles at the friction limit."""
+    """run_plan on a simulated arm: each hold settles at the friction limit."""
 
     def __init__(self, truth, payload_off, s_pd, s_ff, f):
         import gravity_fit as GF
@@ -2014,7 +2154,7 @@ class _SimProbe(GravityProbe):
 
     def hold(self, pose, tau_ff=None, **kw):
         ff = np.zeros(NUM_MOTORS) if tau_ff is None else np.asarray(tau_ff, float)
-        side = np.sign(pose - self._from)
+        side = self._side
         q = self.GF.settle(self.truth, self.data, pose, ff, self.kp, side,
                            self.s_pd, self.s_ff, self.f, payload_off=self.off)
         return dict(q=q, dq=np.zeros(NUM_MOTORS), tau_est=np.zeros(NUM_MOTORS),
@@ -2023,12 +2163,13 @@ class _SimProbe(GravityProbe):
 
 def sysid_selftest(seeds=range(10)) -> int:
     import gravity_fit as GF
-    poses = sample_id_poses()[0]
+    plan = make_plan(verbose=False)
+    poses = np.array(plan["poses"])
     res = [GF.selftest(poses, KP, KD, JOINT_LOW, JOINT_HIGH, seed=s, verbose=(s == 0))
            for s in seeds]
     print(f"[sysid-selftest] {sum(res)}/{len(res)} simulated arms PASS")
 
-    # End to end: run_id_sweep -> saved logs -> --fit, on one simulated arm.
+    # End to end: run_plan -> saved logs -> --fit, on one simulated arm.
     import tempfile
     rng = np.random.default_rng(11)
     nominal = GF.load_model(URDF_PATH)
@@ -2038,7 +2179,7 @@ def sysid_selftest(seeds=range(10)) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for label, on in (("nophone", False), ("phone", True)):
             probe = _SimProbe(truth, None if on else payload, s_pd, s_ff, f)
-            log = probe.run_id_sweep(poses, _ff_model(on))
+            log = probe.run_plan(tour_steps(plan["way"], (False, True)), _ff_model(on))
             log.update(payload=np.array("phone" if on else "none"), label=np.array(label))
             paths.append(os.path.join(tmp, f"sysid_{label}.npz"))
             save_log(paths[-1], log)
@@ -2107,10 +2248,9 @@ def main() -> int:
                     help="six velocity gains; raise to damp comp-OFF buzz")
     ap.add_argument("--out", default=None, help="output .npz path for collection")
     ap.add_argument("--plan", action="store_true",
-                    help="list the --record hold poses with the collision/table check")
-    ap.add_argument("--poses", choices=("sample", "grid"), default="sample",
-                    help="--record poses: sampled for information (default) or the grid sweep")
-    ap.add_argument("--n-poses", type=int, default=24, help="number of sampled poses")
+                    help="sample, check and order the --record hold poses -> data/sysid_plan.json")
+    ap.add_argument("--n-poses", type=int, default=24, help="--plan: poses in TCP_BOX")
+    ap.add_argument("--n-ext", type=int, default=8, help="--plan: extended poses (TCP_BOX_EXT)")
     ap.add_argument("--seed", type=int, default=0, help="pose sampling seed")
     ap.add_argument("--record", metavar="LABEL",
                     help="collect holds for --fit (e.g. nophone / phone) -> "
@@ -2152,10 +2292,7 @@ def main() -> int:
     if args.sysid_selftest:
         return sysid_selftest()
     if args.plan:
-        poses = id_poses(args)
-        plan_check(poses, args.approach_delta)
-        _print_sag(poses)
-        return 0
+        return plan_cmd(args)
     if args.record:
         return record(args)
     if args.fit_scale:

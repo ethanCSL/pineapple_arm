@@ -489,47 +489,66 @@ def selftest(poses, kp, kd, lo, hi, seed=7, urdf=BASE_URDF, verbose=True):
 # ---------------------------------------------------------------- collision
 
 
-def collision_check(poses, urdf=BASE_URDF, skip_links=("base_link",),
-                    payload_prefix="phone"):
-    """Per pose: (link pairs in contact, lowest collision-box point z in the base frame).
+class Clearance:
+    """The URDF collision boxes, built once.
 
     Boxes on joints up to two apart overlap by design and are skipped, except the
-    phone and its mount, which are checked against every other link.
+    phone and its mount, which are checked against every other link. The base
+    boxes only enter the wrist-to-base distance.
     """
-    model = load_model(urdf)
-    gm = pinocchio.buildGeomFromUrdf(model, urdf, pinocchio.GeometryType.COLLISION)
-    keep = [i for i, g in enumerate(gm.geometryObjects)
-            if not any(g.name.startswith(s) for s in skip_links)]
-    parent = {j: model.parents[j] for j in range(model.njoints)}
-    for a in keep:
-        for b in keep:
-            if b <= a:
-                continue
-            ga, gb = gm.geometryObjects[a], gm.geometryObjects[b]
-            ja, jb = ga.parentJoint, gb.parentJoint
-            near = (ja == jb or parent[ja] == jb or parent[jb] == ja
-                    or parent[parent[ja]] == jb or parent[parent[jb]] == ja)
-            phone = ga.name.startswith(payload_prefix) or gb.name.startswith(payload_prefix)
-            if ja == jb or (near and not phone):
-                continue
-            gm.addCollisionPair(pinocchio.CollisionPair(a, b))
-    data, gd = model.createData(), pinocchio.GeometryData(gm)
-    out = []
-    for q6 in poses:
-        q = full_q(model, q6)
-        pinocchio.computeCollisions(model, data, gm, gd, q, False)
-        bad = []
-        for k, cp in enumerate(gm.collisionPairs):
-            if gd.collisionResults[k].isCollision():
-                bad.append(f"{gm.geometryObjects[cp.first].name} x "
-                           f"{gm.geometryObjects[cp.second].name}")
+
+    WRIST = ("5dof", "6dof", "gripper", "phone")
+
+    def __init__(self, urdf=BASE_URDF, base="base_link", payload_prefix="phone"):
+        import coal
+        self._coal = coal
+        self.model = load_model(urdf)
+        self.gm = pinocchio.buildGeomFromUrdf(self.model, urdf, pinocchio.GeometryType.COLLISION)
+        objs = self.gm.geometryObjects
+        self.base = [i for i, g in enumerate(objs) if g.name.startswith(base)]
+        self.arm = [i for i in range(len(objs)) if i not in self.base]
+        self.wrist = [i for i in self.arm if objs[i].name.startswith(self.WRIST)]
+        par = self.model.parents
+        for a in self.arm:
+            for b in self.arm:
+                if b <= a:
+                    continue
+                ja, jb = objs[a].parentJoint, objs[b].parentJoint
+                near = (ja == jb or par[ja] == jb or par[jb] == ja
+                        or par[par[ja]] == jb or par[par[jb]] == ja)
+                phone = (objs[a].name.startswith(payload_prefix)
+                         or objs[b].name.startswith(payload_prefix))
+                if ja == jb or (near and not phone):
+                    continue
+                self.gm.addCollisionPair(pinocchio.CollisionPair(a, b))
+        self.data, self.gd = self.model.createData(), pinocchio.GeometryData(self.gm)
+        self._corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1)
+                                  for z in (-1, 1)], float)
+
+    def check(self, q6):
+        """(link pairs in contact, lowest arm box point z, wrist-to-base distance) [m]."""
+        coal, objs = self._coal, self.gm.geometryObjects
+        pinocchio.computeCollisions(self.model, self.data, self.gm, self.gd,
+                                    full_q(self.model, q6), False)
+        bad = [f"{objs[cp.first].name} x {objs[cp.second].name}"
+               for k, cp in enumerate(self.gm.collisionPairs)
+               if self.gd.collisionResults[k].isCollision()]
         zmin = np.inf
-        corners = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1)
-                            for sz in (-1, 1)], float)
-        for i in keep:
-            half = getattr(gm.geometryObjects[i].geometry, "halfSide", None)
+        for i in self.arm:
+            half = getattr(objs[i].geometry, "halfSide", None)
             if half is not None:
-                M = gd.oMg[i]
-                zmin = min(zmin, ((corners * half) @ M.rotation.T + M.translation)[:, 2].min())
-        out.append((bad, float(zmin)))
-    return out
+                M = self.gd.oMg[i]
+                zmin = min(zmin, ((self._corners * half) @ M.rotation.T
+                                  + M.translation)[:, 2].min())
+        tf = {i: coal.Transform3s(self.gd.oMg[i].rotation, self.gd.oMg[i].translation)
+              for i in self.wrist + self.base}
+        dist = min(coal.distance(objs[a].geometry, tf[a], objs[b].geometry, tf[b],
+                                 coal.DistanceRequest(), coal.DistanceResult())
+                   for a in self.wrist for b in self.base)
+        return bad, float(zmin), float(dist)
+
+
+def collision_check(poses, urdf=BASE_URDF):
+    """Per pose: (link pairs in contact, lowest collision-box point z in the base frame)."""
+    c = Clearance(urdf)
+    return [c.check(q)[:2] for q in poses]

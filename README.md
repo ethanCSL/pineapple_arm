@@ -21,28 +21,35 @@ network interface. Keep the workspace clear and run only one controller at a tim
 
 ## 2. Identify gravity (link masses, friction, torque scales)
 
-Static holds with model gravity feedforward, each pose approached from below
-and from above, so the arm only moves a few degrees off each pose. Two runs:
+Static holds with model gravity feedforward, each pose approached from 0.04 rad
+below and above and crept into over 1 s, so the arm only moves a few degrees
+off each pose. Two runs:
 without the phone, then with it. `--ff both` adds holds without feedforward
-(sag up to ~15 deg) to also identify the PD-path torque scale. The
+(sag up to ~25 deg on the extended poses) to also identify the PD-path torque scale. The
 phone (177 g, position from CAD) is the known load that fixes the motor torque
 scales; the fit then solves link masses and CoMs, friction and both torque
 scales (PD path and `motor_cmd.tau` path) in one least squares.
 
 ```bash
 python verify_gravity.py --sysid-selftest      # simulated arms, no hardware
-python verify_gravity.py --plan                # sampled hold poses, collision, sag
-python verify_gravity.py eth0 --record nophone --payload none
-python verify_gravity.py eth0 --record phone --payload phone
+python verify_gravity.py --plan                # hold poses -> data/sysid_plan.json
+python verify_gravity.py --record nophone --payload none
+python verify_gravity.py --record phone --payload phone
 python verify_gravity.py --fit data/sysid_nophone_*.npz data/sysid_phone_*.npz
 python verify_gravity.py --fit data/sysid_nophone_*.npz data/sysid_phone_*.npz --write
 ```
 
-- Poses are sampled (`--seed`, `--n-poses`, default 24) inside the joint range,
-  with fore_arm below +0.65 rad, arm_base below 1.75 rad and the wrist within
-  +-1.2 rad, 20 mm above the table, at most 15 deg PD-only sag, and picked for
-  the most information on the link parameters. Every hold pose and every ramp
-  between them is checked for self-collision. `--poses grid` uses the old sweep.
+- `--plan` samples poses (`--seed`) with the TCP in `TCP_BOX` (24, `--n-poses`)
+  and with the arm extended in `TCP_BOX_EXT` (8, `--n-ext`), boxes in the base
+  frame with z above the table. Every pose keeps 40 mm to the table and 60 mm
+  between the wrist (gripper, phone) and the base, needs at most 65 % of the
+  motor torque limit with 0.2 kg extra at the TCP, and has clear paths to the
+  hub (`HUB`). The most informative poses are chosen and toured from the hub; a
+  move that fails the check goes via the hub. Every commanded move is checked.
+- `--record` checks the path from the rest pose to the hub, moves there on
+  Enter and waits for a second Enter. At the end, on Ctrl+C or an abort it
+  returns to the rest pose via the hub, with feedforward, if that path passes
+  the check; otherwise it damps (kp 0) until Enter.
 - `--fit` prints the scales, friction, residual before/after and the link
   masses/CoMs. A fit outside the plausibility limits (scale 0.8-1.25, mass
   0.5-2x, CoM shift 50 mm, friction >= 0) is rejected and nothing is written.
