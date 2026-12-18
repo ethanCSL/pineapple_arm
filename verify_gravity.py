@@ -353,11 +353,21 @@ def _ff_model(payload):
     return ff
 
 
-def run_fit(paths, write=False, fit_bias=False):
+def run_fit(paths, write=False, fit_bias=False, fix_scales=False):
+    """``fix_scales``: torque scales held at 1, link params and friction only. Hold
+    scatter inside the friction band is then ~0.3 Nm per row, and the link mass and
+    CoM limits only warn: the params need only reproduce the torques."""
     import gravity_fit as GF
     model = GF.load_model(GF.BASE_URDF)
     holds = GF.Holds.concat([GF.holds_from_log(load_log(p)) for p in paths])
-    r = GF.fit(model, holds, GF.payload_params(model, GF.BASE_URDF), fit_bias=fit_bias)
+    prior = GF.Prior(scale_sigma=1e-6, meas_sigma=0.3) if fix_scales else GF.Prior()
+    r = GF.fit(model, holds, GF.payload_params(model, GF.BASE_URDF), prior=prior,
+               fit_bias=fit_bias)
+    if fix_scales:
+        soft = [p for p in r.problems if p.startswith("body ")]
+        r.problems = [p for p in r.problems if p not in soft]
+        for p in soft:
+            print(f"[fit] note (scales fixed): {p}")
     print(GF.report(model, r))
     for run in np.unique(holds.run):
         m = holds.run == run
@@ -2277,6 +2287,8 @@ def main() -> int:
     ap.add_argument("--ff", choices=("model", "both", "off"), default="model",
                     help="with --record: holds with model feedforward (default; small "
                          "deflection), or also without it (sags ~15 deg, adds the PD scale)")
+    ap.add_argument("--fix-scales", action="store_true",
+                    help="with --fit: torque scales at 1, fit link params and friction only")
     ap.add_argument("--fit", nargs="+", metavar="NPZ",
                     help="offline: fit link masses, friction and torque scales from "
                          "--record logs (with and without the phone)")
@@ -2305,7 +2317,8 @@ def main() -> int:
     if len(modes) > 1:
         ap.error(f"{', '.join(modes)} are separate modes; pick one")
     if args.fit:
-        return run_fit(args.fit, write=args.write, fit_bias=args.fit_bias)
+        return run_fit(args.fit, write=args.write, fit_bias=args.fit_bias,
+                       fix_scales=args.fix_scales)
     if args.sysid_selftest:
         return sysid_selftest()
     if args.plan:
