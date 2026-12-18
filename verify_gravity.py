@@ -1961,10 +1961,21 @@ def record(args) -> int:
         probe.wait_for_state()
         q0 = probe.snapshot()[0]
         import gravity_fit as GF
-        bad = GF.collision_check([q0], URDF_PATH)[0][0]
-        if bad:
-            print(f"[record] start pose in contact: {bad}; not started")
+        # The rest pose can overlap the conservative boxes (the arm is really
+        # there): allow those pairs, but the first move must clear them and
+        # touch nothing else.
+        first = np.clip(poses[0] - args.approach_delta, JOINT_LOW + 0.05, JOINT_HIGH - 0.05)
+        path = GF.collision_check([q0 + t * (first - q0) for t in np.linspace(0, 1, 30)],
+                                  URDF_PATH)
+        at_start = set(path[0][0])
+        new = sorted({p for b, _ in path for p in b} - at_start)
+        if new or path[-1][0]:
+            print(f"[record] first move from the start pose hits {new or path[-1][0]}; "
+                  "not started")
             return 1
+        if at_start:
+            print(f"[record] start pose overlaps {sorted(at_start)} in the model; "
+                  "the first move clears it")
         log = probe.run_id_sweep(poses, _ff_model(args.payload == "phone"), modes,
                                  approach_delta=args.approach_delta,
                                  settle_s=args.settle, window_s=args.window,
