@@ -50,7 +50,7 @@ KD = np.array([0.5, 1.0, 1.0, 0.5, 0.5, 0.5])
 MOTOR_TAU_LIMIT = np.array([27.0, 27.0, 27.0, 7.0, 7.0, 7.0])
 SAFETY_TAU = 0.90 * MOTOR_TAU_LIMIT
 FF_LIMIT = 0.6 * MOTOR_TAU_LIMIT  # cap on the --record feedforward
-RAMP_SPEED = 0.3  # rad/s, fastest joint on average during --record moves (min-jerk peak 1.9x)
+RAMP_SPEED = 0.25  # rad/s, peak speed of the fastest joint during --record moves
 DQ_LIMIT = np.array([30.0, 10.0, 10.0, 30.0, 30.0, 30.0])  # rad/s abort ceiling
 
 # Bodies 0..5 of the pinocchio model are the six arm links; the gravity-relevant
@@ -115,7 +115,7 @@ PAYLOAD_ALLOWANCE = 0.2  # kg at the TCP
 APPROACH = 0.04          # rad, each hold is approached from pose -+ APPROACH
 CREEP_S = 1.0            # s, approach offset -> hold pose
 MIN_MOVE_S = 1.5
-REST_SPEED = 0.15  # rad/s, moves between the rest pose and the hub
+REST_SPEED = 0.15  # rad/s, peak, moves between the rest pose and the hub
 REST_MOVE_S = 4.0
 PATH_STEP = 0.05         # rad between path check points
 HUB = CENTER             # start, detour and return pose of the tour
@@ -128,7 +128,8 @@ PLAN_FILE = "data/sysid_plan.json"
 
 
 def _move_s(a, b, speed=RAMP_SPEED, min_s=MIN_MOVE_S):
-    return max(min_s, float(np.abs(np.asarray(b) - np.asarray(a)).max()) / speed)
+    """Min-jerk duration whose peak joint speed (1.875 x mean) is ``speed``."""
+    return max(min_s, 1.875 * float(np.abs(np.asarray(b) - np.asarray(a)).max()) / speed)
 
 
 def _rest_s(a, b):
