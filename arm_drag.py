@@ -1882,6 +1882,8 @@ def main() -> int:
                     help="damping WANTED while floating (before the S correction)")
     ap.add_argument("--fric", action="store_true",
                     help="start with friction compensation on")
+    ap.add_argument("--no-phone", action="store_true",
+                    help="drop phone_link's mass from the gravity model (phone off)")
     ap.add_argument("--mon", action="store_true",
                     help="start with the live readout on")
     args = ap.parse_args()
@@ -1900,6 +1902,8 @@ def main() -> int:
 
     if args.selftest:
         return selftest()
+    if args.no_phone:
+        arm_ff.drop_link_mass("phone_link")
 
     try:
         res = resolve_gravity_scales(args.log, use_ident=not args.no_ident,

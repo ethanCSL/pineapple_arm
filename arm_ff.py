@@ -6,6 +6,7 @@ domain. Optional link-mass and command-scale overlays live under ``model/``.
 
 import json
 import os
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pinocchio
@@ -77,6 +78,23 @@ if _GRAV_SCALES is not None:
     _apply_mass_scales(GRAV_MODEL, _GRAV_SCALES)
     print("[arm_ff] gravity compensation using calibrated link mass scales: "
           + np.array2string(np.round(_GRAV_SCALES, 3)))
+
+
+def drop_link_mass(link):
+    """Rebuild GRAV_MODEL without ``link``'s inertial, e.g. "phone_link" when the
+    phone is off the mount."""
+    global GRAV_MODEL, GRAV_DATA
+    root = ET.parse(GRAV_URDF).getroot()
+    node = next((l for l in root.iter("link") if l.get("name") == link), None)
+    if node is None or node.find("inertial") is None:
+        raise ValueError(f"{GRAV_URDF}: no inertial on link {link!r}")
+    node.remove(node.find("inertial"))
+    model = pinocchio.buildModelFromXML(ET.tostring(root, encoding="unicode"))
+    if _GRAV_SCALES is not None:
+        _apply_mass_scales(model, _GRAV_SCALES)
+    GRAV_MODEL, GRAV_DATA = model, model.createData()
+    print(f"[arm_ff] gravity model without {link}")
+
 
 # Motor limits [N*m]. j0 is deliberately held below its DM-4340 rating; feedforward
 # leaves headroom for feedback. Some controllers also derive cost weights from this table.
