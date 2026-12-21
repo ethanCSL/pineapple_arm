@@ -14,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 import pinocchio
 
-import arm_ik
+from arm import arm_ik
 
 NUM_ARM_DOF = arm_ik.NUM_ARM_DOF  # 6
 
@@ -37,7 +37,7 @@ def build_arm_model(apply_calibration: bool = True):
     ``arm_ik.IK_MODEL`` is nq=nv=8 (6 arm + 2 finger slides). Locking keeps the finger
     mass but removes the DOFs so the dynamics are square and match the actuated
     joints (same reason ``arm_mujoco.fresh_spec`` welds them in MuJoCo).
-    Applies ``model/gravity_calib.json`` mass scales so this agrees with the gravity
+    Applies ``arm/model/gravity_calib.json`` mass scales so this agrees with the gravity
     compensation the hardware is actually running.
     """
     full = arm_ik.IK_MODEL
@@ -47,7 +47,7 @@ def build_arm_model(apply_calibration: bool = True):
              if locked else full.copy())
     if apply_calibration:
         try:
-            import arm_ff
+            from arm import arm_ff
             scales = arm_ff.load_gravity_calibration()
             if scales is not None:
                 arm_ff._apply_mass_scales(model, scales)

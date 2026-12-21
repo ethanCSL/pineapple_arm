@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pinocchio
 
-import arm_ik
+from arm import arm_ik
 
 NUM_ARM_DOF = arm_ik.NUM_ARM_DOF
 
@@ -20,10 +20,10 @@ CALIB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "model", "gravity_calib.json")
 TAU_CMD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "model", "tau_cmd_scale.json")
-# verify_gravity.py --fit --write saves the calibrated model; it replaces the CAD one.
+# Default gravity model includes the phone. Replay selects the mount-only model.
 CALIBRATED_URDF = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               "model", "robot_iphumi17_calibrated.urdf")
-GRAV_URDF = CALIBRATED_URDF if os.path.isfile(CALIBRATED_URDF) else arm_ik.URDF_FILENAME
+                               "model", "arm_gravity.urdf")
+GRAV_URDF = CALIBRATED_URDF
 GRAV_MODEL = pinocchio.buildModelFromUrdf(GRAV_URDF)
 GRAV_DATA = GRAV_MODEL.createData()
 

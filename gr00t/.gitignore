@@ -1,0 +1,3 @@
+.deps/
+*.npz
+__pycache__/

@@ -20,10 +20,10 @@ import time
 
 import numpy as np
 
-import arm_ff
-import ee_traj as T
-import verify_gravity as VG
-from arm_control import check_gains
+from arm import arm_ff
+from arm_tests import ee_traj as T
+from arm_tests import verify_gravity as VG
+from arm_tests.arm_control import check_gains
 
 NUM_MOTORS = 6
 DT = 0.005  # 200 Hz, matches pineapple_arm.py
@@ -76,13 +76,14 @@ STATES = ("hold", "engaging", "float", "caught", "homing")
 STATE_CODE = {s: i for i, s in enumerate(STATES)}
 
 LOG_SCHEMA_VERSION = 1
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DATA_DIR = VG.DATA_DIR
+OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output")
 
 
 # Identified-model resolution
 
 def find_latest_log(data_dir=DATA_DIR):
-    """Newest real gravity log in ``data/``, or None. Synthetic/derived files out."""
+    """Newest real gravity log in ``arm_tests/data/``, or None. Synthetic/derived files out."""
     cands = [p for p in glob.glob(os.path.join(data_dir, "grav_*.npz"))
              if "selftest" not in os.path.basename(p)
              and "scaletest" not in os.path.basename(p)]
@@ -111,7 +112,7 @@ def resolve_gravity_scales(npz_path=None, use_ident=True, raw_kd=False):
     if path is None:
         return dict(g_scale=g_scale, kd_div=kd_div,
                     g_why=["URDF (no log found)"] * NUM_MOTORS, kd_why=kd_why,
-                    source="none: no data/grav_*.npz found -> pure URDF", rows=[])
+                    source="none: no arm_tests/data/grav_*.npz found -> pure URDF", rows=[])
     log = VG.load_log(path)
     names = [str(x) for x in np.asarray(log["joint_names"]).ravel()]
     if names != JOINT_NAMES:
@@ -264,6 +265,9 @@ class DragController:
         self.float_q0 = np.zeros(NUM_MOTORS)
         self.drift = np.zeros(NUM_MOTORS)      # EWMA of dq, for the live readout
         self.abort_reason = ""
+        self._release = False
+        self._settled = self._fade = self._zero_ticks = 0
+        self._released = threading.Event()
         self._homed = threading.Event()        # set when a homing ramp completes
         self.is_running = False
         self.thread = None
@@ -353,7 +357,8 @@ class DragController:
             self.low_cmd.motor_cmd[i].kd = float(kd[i])
             self.low_cmd.motor_cmd[i].tau = float(tau_ff[i])
         self.low_cmd.crc = self.crc.Crc(self.low_cmd)
-        self.pub.Write(self.low_cmd)
+        if self.pub.Write(self.low_cmd) is False:
+            raise RuntimeError("lowcmd publish failed")
 
     # Safety
     def _violation_str(self, j, qk, dqk, tauk):
@@ -591,7 +596,12 @@ class DragController:
         tau += limit_barrier(qk, dqk)   # the barrier is a commanded torque too
         lim = arm_ff.FF_CLAMP_FRAC * MOTOR_TAU_LIMIT
         tau = np.clip(tau, -lim, lim)
+        if self._release and self._homed.is_set() and self.state == "hold":
+            scale = self._release_scale(qk, dqk)
+            kp, kd, tau = kp * scale, kd * scale, tau * scale
         self._write(q_des, kp, kd, tau)
+        if self._zero_ticks >= max(3, int(0.10 / self.dt)):
+            self._released.set()
 
         a = self.dt / DRIFT_TAU_S
         self.drift = (1.0 - a) * self.drift + a * dqk
@@ -600,6 +610,37 @@ class DragController:
         if self.monitor:
             self._readout(t, qk, dqk, tauk, tau)
         return qk, dqk, tauk, tau
+
+    def _release_scale(self, q, dq):
+        # The nominal rest pose has a folded joint about 6 degrees off zero.
+        if not self._fade:
+            settled = np.max(np.abs(q)) < np.deg2rad(10) and np.max(np.abs(dq)) < 0.15
+            self._settled = self._settled + 1 if settled else 0
+            if self._settled * self.dt < 0.25:
+                return 1.0
+            print("[drag] rest stable, fading all gains and torque")
+        steps = max(1, round(1.0 / self.dt))
+        self._fade = min(steps, self._fade + 1)
+        if self._fade == steps:
+            self._zero_ticks += 1
+        return 1.0 - self._fade / steps
+
+    def finish_at_rest(self):
+        print("[drag] support the arm: returning to rest then releasing all six axes")
+        self.go_home(timeout=max(8.0, self.engage_s + 3.0))
+        if self.is_running and self._homed.is_set() and self.state == "hold":
+            self._release = True
+            deadline = time.monotonic() + 5.0
+            while self.is_running and not self._released.wait(0.025):
+                if not self._fade and time.monotonic() > deadline:
+                    break
+                if not self.thread.is_alive() or time.monotonic() > deadline + 3.0:
+                    break
+        if self._released.is_set():
+            print("[drag] sent zero kp, kd and torque on all axes (interface stays on)")
+        else:
+            self.abort_reason = self.abort_reason or "rest/release not confirmed"
+            print("[drag] WARNING: release incomplete; motors may still exert torque")
 
     def run(self):
         """200 Hz control loop. On abort: catch, then home, then stop."""
@@ -919,9 +960,9 @@ HELP = """Commands:
   fric [on|off]           -> friction compensation (helps hand-guiding, may buzz)
   mon [on|off]            -> live per-joint readout at 2 Hz
   rec [name] / stop       -> start / finish a session capture (npz + png + metrics)
-  home                    -> ramp back to the zero pose and hold
+  home                    -> same as exit: return to rest, release torque and quit
   help                    -> this list
-  exit                    -> home, then shut down"""
+  exit                    -> return to rest, release torque and quit (also Ctrl+C/D at prompt)"""
 
 
 def _parse_toggle(tokens, current):
@@ -1084,7 +1125,7 @@ def _cmd_stop(ctl, handsoff_nm):
     if log is None:
         print("[drag] nothing was recorded (`rec` first)")
         return
-    path = os.path.join(DATA_DIR, time.strftime("drag_%Y%m%d_%H%M%S.npz"))
+    path = os.path.join(OUTPUT_DIR, time.strftime("drag_%Y%m%d_%H%M%S.npz"))
     VG.save_log(path, log)
     print(f"[drag] saved {path}")
     m = session_metrics(log, handsoff_nm=handsoff_nm)
@@ -1099,7 +1140,7 @@ def repl(ctl, handsoff_nm=HANDSOFF_NM, log_arg=None):
             line = input("DRAG :").strip()
         except (EOFError, KeyboardInterrupt):
             print()
-            break
+            return True
         tokens = line.split()
         if not tokens:
             continue
@@ -1114,7 +1155,7 @@ def repl(ctl, handsoff_nm=HANDSOFF_NM, log_arg=None):
             elif name == "hold":
                 ctl.request("hold")
             elif name == "home":
-                ctl.go_home()
+                return True
             elif name == "trim":
                 _cmd_trim(ctl, tokens)
             elif name == "model":
@@ -1136,7 +1177,7 @@ def repl(ctl, handsoff_nm=HANDSOFF_NM, log_arg=None):
             elif name == "help":
                 print(HELP)
             elif name == "exit":
-                break
+                return True
             else:
                 print(f"Unknown command: {name}. `help` for the list.")
         except Exception as e:
@@ -1180,7 +1221,7 @@ def _test_resolve():
     """The resolved model must use fitted scales on observable joints and 1.0 elsewhere."""
     path = find_latest_log()
     if path is None:
-        print("[selftest] resolve: SKIPPED (no data/grav_*.npz)")
+        print("[selftest] resolve: SKIPPED (no arm_tests/data/grav_*.npz)")
         return True
     res = resolve_gravity_scales(path)
     rows = {r["j"]: r for r in res["rows"]}
@@ -1623,6 +1664,23 @@ def _test_watchdog():
     return _check("watchdog debounce + stale detection", ok)
 
 
+def _test_rest_release():
+    zero = np.zeros(NUM_MOTORS)
+    q = np.deg2rad([0, 0, -6, 1, 0, 0])
+    ctl = _FakeDrag([(q, zero, zero)])
+    ctl._release = True
+    ctl._homed.set()
+    for _ in range(80):
+        if ctl._release_scale(q, zero + 0.3) != 1 or ctl._release_scale(q * 3, zero) != 1:
+            return False
+    for _ in range(300):
+        ctl._tick()
+    gains = np.array([cmd[1][3] for cmd in ctl.sent])
+    return _check("settle then fade to sustained zero command",
+                  ctl._released.is_set() and gains[0] > 0 and np.all(np.diff(gains) <= 0)
+                  and all(np.all(v == 0) for cmd in ctl.sent[-10:] for v in cmd[1:]))
+
+
 def _test_homing():
     """`home` must ramp q_des to zero from wherever the arm is, holding kp."""
     q0 = np.array([0.0, 0.8, -0.8, 0.3, 0.0, 0.0])
@@ -1827,6 +1885,7 @@ def selftest():
     ok = _test_engage_at_home() and ok
     ok = _test_catch_discriminates() and ok
     ok = _test_homing() and ok
+    ok = _test_rest_release() and ok
     ok = _test_barrier() and ok
     ok = _test_write_guard() and ok
     ok = _test_torque_law() and ok
@@ -1852,7 +1911,7 @@ def main() -> int:
                     help="DDS network interface (e.g. eth0)")
     ap.add_argument("--log", metavar="NPZ", default=None,
                     help="gravity log to take the identified per-joint factors from "
-                         "(default: newest data/grav_*.npz)")
+                         "(default: newest arm_tests/data/grav_*.npz)")
     ap.add_argument("--no-ident", action="store_true",
                     help="ignore the identification and use the plain URDF model "
                          "(the A/B baseline)")
@@ -1924,6 +1983,7 @@ def main() -> int:
     ChannelFactoryInitialize(1, args.net)
 
     ctl = None
+    release = False
     try:
         ctl = DragController(res["g_scale"], res["kd_div"], kd_drag=kd_drag,
                              dq_catch=args.dq_catch, max_drift=args.max_drift,
@@ -1937,8 +1997,9 @@ def main() -> int:
         ctl.wait_for_state()
         ctl.start()
         print("[drag] holding the current pose with gravity comp. `engage` to float.")
-        repl(ctl, handsoff_nm=args.handsoff_nm, log_arg=args.log)
+        release = repl(ctl, handsoff_nm=args.handsoff_nm, log_arg=args.log)
     except KeyboardInterrupt:
+        release = ctl is not None and ctl.is_running
         print("\n[drag] interrupted")
     except (TimeoutError, RuntimeError, ValueError) as e:
         print(f"[drag] ERROR: {e}")
@@ -1948,8 +2009,13 @@ def main() -> int:
             if ctl._rec:
                 print("[drag] discarding an unsaved recording (use `stop` to keep it)")
             if ctl.is_running:
-                ctl.go_home()      # ramp down under the live loop
-                ctl.stop()
+                try:
+                    if release:
+                        ctl.finish_at_rest()
+                    else:
+                        ctl.go_home()
+                finally:
+                    ctl.stop()
             elif ctl.has_state():
                 ctl.safe_return()  # loop is dead: bring it down here
     return 2 if (ctl is not None and ctl.abort_reason) else 0

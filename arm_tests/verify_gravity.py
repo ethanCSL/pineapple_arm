@@ -27,8 +27,8 @@ TIME_SOURCE = "state_arrival_perf_counter"
 JOINT_NAMES = ["arm_joint", "arm_base_joint", "upper_arm_joint",
                "fore_arm_joint", "5dof_joint", "gripper_case_joint"]
 
-URDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "model", "robot_iphumi17.urdf")
+URDF_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "arm", "model", "robot_iphumi17.urdf")
 
 
 def _urdf_limits(path=URDF_PATH):
@@ -127,7 +127,8 @@ SAMPLE_SHOULDER_MIN = 0.5
 SAMPLE_ELBOW_MAX = -0.5
 SAMPLE_FORE_MAX = 0.65
 SAMPLE_WRIST_ABS = 1.2
-PLAN_FILE = "data/sysid_plan.json"
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+PLAN_FILE = os.path.join(DATA_DIR, "sysid_plan.json")
 
 
 def _move_s(a, b, speed=RAMP_SPEED, min_s=MIN_MOVE_S):
@@ -143,7 +144,7 @@ class _Planner:
     """Clearance, workspace and torque checks of --record poses and paths."""
 
     def __init__(self):
-        import gravity_fit as GF
+        from arm_tests import gravity_fit as GF
         self.GF = GF
         self.clear = GF.Clearance(URDF_PATH)
         self.model = GF.load_model(URDF_PATH)
@@ -340,7 +341,7 @@ def plan_duration(plan, modes, settle, window, q0=None):
 
 def _ff_model(payload):
     """Raw gravity feedforward from the nominal URDF, payload in or out."""
-    import gravity_fit as GF
+    from arm_tests import gravity_fit as GF
     model = GF.load_model(URDF_PATH)
     data = model.createData()
     pb, pphi = GF.payload_params(model, URDF_PATH)
@@ -357,7 +358,7 @@ def run_fit(paths, write=False, fit_bias=False, fix_scales=False):
     """``fix_scales``: torque scales held at 1, link params and friction only. Hold
     scatter inside the friction band is then ~0.3 Nm per row, and the link mass and
     CoM limits only warn: the params need only reproduce the torques."""
-    import gravity_fit as GF
+    from arm_tests import gravity_fit as GF
     model = GF.load_model(GF.BASE_URDF)
     holds = GF.Holds.concat([GF.holds_from_log(load_log(p)) for p in paths])
     prior = GF.Prior(scale_sigma=1e-6, meas_sigma=0.3) if fix_scales else GF.Prior()
@@ -732,6 +733,15 @@ class GravityProbe:
         return log
 
 
+def _plot_stem(path):
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.dirname(os.path.abspath(path)) == DATA_DIR:
+        folder = os.path.join(base, "output")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, os.path.basename(path))
+    return os.path.splitext(path)[0]
+
+
 def save_log(path, log):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     np.savez(path, **log)
@@ -746,7 +756,7 @@ def _gravity_regressor(q_arm):
     """Rows 0..5 of pinocchio's joint-torque regressor at (q, v=0, a=0), so that
     ``Y @ phi = g(q)``. Returns the full (6, 10*nbodies) matrix."""
     import pinocchio
-    import arm_ik
+    from arm import arm_ik
     model, data = arm_ik.IK_MODEL, arm_ik.IK_DATA
     q = arm_ik.mj_arm_to_pin(q_arm)
     zero = np.zeros(model.nv)
@@ -758,7 +768,7 @@ def _nominal_link_params():
     """Per arm link: (column indices into the full regressor, nominal gravity
     params phi0 = [m, m*cx, m*cy, m*cz]). Scaling all four by ``s`` is exactly
     scaling that link's mass by ``s`` with its CoM held fixed."""
-    import arm_ik
+    from arm import arm_ik
     model = arm_ik.IK_MODEL
     per_link = []
     for b in ARM_LINKS:
@@ -902,11 +912,11 @@ def analyze(path, reg=1e-2, tol_nm=0.6, apply=False, force_calib=False,
             outlier_nm=0.3, min_improve=0.3):
     """Verify model vs measured, then calibrate mass scale.
 
-    ``apply=True`` writes the ``model/gravity_calib.json`` overlay that ``arm_ff``
+    ``apply=True`` writes the ``arm/model/gravity_calib.json`` overlay that ``arm_ff``
     loads, but ONLY when the fit is valid, the collection complete, and every scale
     in range.
     """
-    import arm_ff
+    from arm import arm_ff
 
     log = load_log(path)
     names = [str(x) for x in np.asarray(log["joint_names"]).ravel()]
@@ -1019,15 +1029,15 @@ def analyze(path, reg=1e-2, tol_nm=0.6, apply=False, force_calib=False,
     return 0 if (cal["model_good"] or cal["emit"]) else 1
 
 
-CALIB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "model", "gravity_calib.json")
+CALIB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "arm", "model", "gravity_calib.json")
 # Must match arm_ff.MASS_SCALE_MIN/MAX (the overlay loader rejects anything wider).
 MASS_SCALE_MIN, MASS_SCALE_MAX = 0.5, 1.5
 
 
 def _apply_overlay(applied, fit_valid, complete_ok, source_npz,
                    rms_before, rms_after, reg):
-    """Write model/gravity_calib.json from a validated per-link mass-scale fit."""
+    """Write arm/model/gravity_calib.json from a validated per-link mass-scale fit."""
     import json
     if not fit_valid:
         print("[apply] REFUSED: fit is invalid; not writing an overlay.")
@@ -1070,7 +1080,7 @@ def _write_calib_report(npz_path, rows, rms_before, rms_after, reg):
         f"# residual RMS: {rms_before:.5f} -> {rms_after:.5f} Nm   (reg={reg})",
         "#",
         "# To apply a fit that passes the gate: run --analyze <log.npz> --apply.",
-        "# This writes model/gravity_calib.json; restart controllers to reload it.",
+        "# This writes arm/model/gravity_calib.json; restart controllers to reload it.",
         "# Re-run --analyze on a NEW collection to confirm the error dropped.",
         "links:",
     ]
@@ -1106,7 +1116,7 @@ def _plot(npz_path, tau_meas, g_model):
         ax.set_ylabel("measured [Nm]"); ax.grid(alpha=0.3); ax.legend(fontsize=7)
     fig.suptitle("Gravity comp: measured static torque vs model prediction")
     fig.tight_layout()
-    out = os.path.splitext(npz_path)[0] + "_verify.png"
+    out = _plot_stem(npz_path) + "_verify.png"
     fig.savefig(out, dpi=110); plt.close(fig)
     print(f"[plot] wrote {out}")
 
@@ -1122,7 +1132,7 @@ def _joint_metrics(log, model_g=None):
     ``sag_ratio``: they are independent channels (torque sensor vs encoder), so
     comparing them separates "the motor lied" from "the motor did not deliver".
     """
-    import arm_ff
+    from arm import arm_ff
     q = np.asarray(log["q_meas"], float)
     tau = np.asarray(log["tau_meas"], float)
     qd = np.asarray(log["q_des"], float) if "q_des" in log else None
@@ -1263,7 +1273,7 @@ def compute_joint_scales(log):
     missing joint as "not identified") plus the shared ``g``/``tau``/``sag``/``gmax``
     arrays the printer and plotter need. ``row["good"]`` is the trust flag.
     """
-    import arm_ff
+    from arm import arm_ff
 
     q = np.asarray(log["q_meas"], float)
     tau = np.asarray(log["tau_meas"], float)
@@ -1350,7 +1360,7 @@ def fit_scale(path, out=None):
     (table, suggested constants, ``<npz>_scale.png``).
     """
     try:
-        import arm_ff  # noqa: F401  -- model needed for g(q)
+        from arm import arm_ff  # noqa: F401  -- model needed for g(q)
     except Exception as e:
         print(f"[fit] ERROR: needs pinocchio/arm_ff for the model: {e}")
         return 2
@@ -1491,7 +1501,7 @@ def _scale_plot(path, g, tau, sag, rows, out=None):
         ax.set_xlabel("model g [Nm]", fontsize=8); ax.grid(alpha=0.3)
     fig.suptitle(f"per-joint scale fit -- {os.path.basename(path)}")
     fig.tight_layout()
-    out = out or os.path.splitext(path)[0] + "_scale.png"
+    out = out or _plot_stem(path) + "_scale.png"
     fig.savefig(out, dpi=110); plt.close(fig)
     print(f"[fit] wrote {out}")
 
@@ -1503,7 +1513,7 @@ def compare(path_a, path_b, out=None):
     robot, then see which channels disagree and why. Returns 0, or 2 on a load error.
     """
     try:
-        import arm_ff  # noqa: F401  -- model needed for g(q)
+        from arm import arm_ff  # noqa: F401  -- model needed for g(q)
     except Exception as e:
         print(f"[cmp] ERROR: needs pinocchio/arm_ff for the model: {e}")
         return 2
@@ -1672,7 +1682,7 @@ def _compare_plot(path_a, path_b, A, B, n_matched, out=None):
            + (f"   ({n_matched} matched poses)" if n_matched else "   (sweeps differ)"))
     fig.suptitle(ttl)
     fig.tight_layout()
-    out = out or (os.path.splitext(path_a)[0] + "_vs_"
+    out = out or (_plot_stem(path_a) + "_vs_"
                   + os.path.basename(os.path.splitext(path_b)[0]) + "_compare.png")
     fig.savefig(out, dpi=110); plt.close(fig)
     print(f"[cmp] wrote {out}")
@@ -1804,7 +1814,7 @@ def plot_raw(path, out=None, dq_tol=0.1, tau_std_tol=0.5):
         title += f"\nINCOMPLETE: {reason}"
     fig.suptitle(title)
     fig.tight_layout()
-    out = out or os.path.splitext(path)[0] + "_raw.png"
+    out = out or _plot_stem(path) + "_raw.png"
     fig.savefig(out, dpi=110); plt.close(fig)
 
     print(f"\n=== raw log: {path} ===")
@@ -1902,7 +1912,7 @@ def _collection_selftest() -> bool:
 
 def _gate_selftest() -> bool:
     """Offline checks for the calibration adequacy/generalization gate (no hardware)."""
-    import arm_ff
+    from arm import arm_ff
     poses = build_pose_sweep(density=2)
     P = len(poses)
     g = np.array([arm_ff.gravity_torque(poses[p]) for p in range(P)])
@@ -1939,7 +1949,7 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
     recovery: gravity constrains base parameters, so one link's mass is only
     partially separable -- and reproduction is what the feedforward needs.
     """
-    import arm_ff
+    from arm import arm_ff
 
     train = build_pose_sweep(density=2)
     # Shifted poses keep validation independent from training.
@@ -1961,8 +1971,8 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
         time_source=np.array("synthetic"),
         complete=np.array(True), abort_reason=np.array(""),
     )
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "data", "grav_selftest.npz")
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "output", "grav_selftest.npz")
     save_log(path, log)
     print(f"[selftest] synthetic log: link '{JOINT_NAMES[perturb_link]}' mass x{mass_scale}")
     analyze(path, reg=reg)
@@ -1982,11 +1992,11 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
 
     # Exercise overlay write, load, apply, and gravity evaluation.
     # Exercises the real overlay IO + inertia scaling (via a TEMP file, so the
-    # canonical model/gravity_calib.json is never touched by the test).
+    # canonical arm/model/gravity_calib.json is never touched by the test).
     import json
     import tempfile
     import pinocchio
-    import arm_ik
+    from arm import arm_ik
     scales = np.clip(s_hat, MASS_SCALE_MIN, MASS_SCALE_MAX)
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
         json.dump({"joint_names": JOINT_NAMES,
@@ -2085,7 +2095,7 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
 
 def _print_sag(poses):
     """Predicted PD-only sag per pose (deg), from the nominal model."""
-    import gravity_fit as GF
+    from arm_tests import gravity_fit as GF
     model = GF.load_model(URDF_PATH)
     data = model.createData()
     sag = np.array([GF.settle(model, data, q, np.zeros(NUM_MOTORS), KP, np.zeros(NUM_MOTORS),
@@ -2154,7 +2164,7 @@ def record(args) -> int:
             probe.checked_return(planner, rest, ff_fn, allow)
     if log is not None and len(log["h_q"]):
         log.update(payload=np.array(args.payload), label=np.array(args.record))
-        out = args.out or time.strftime(f"data/sysid_{args.record}_%Y%m%d_%H%M%S.npz")
+        out = args.out or os.path.join(DATA_DIR, time.strftime(f"sysid_{args.record}_%Y%m%d_%H%M%S.npz"))
         save_log(out, log)
         print(f"[record] saved {out}  ({len(log['h_q'])} holds, "
               f"{int(log['h_ok'].sum())} static)")
@@ -2166,7 +2176,7 @@ class _SimProbe(GravityProbe):
     """run_plan on a simulated arm: each hold settles at the friction limit."""
 
     def __init__(self, truth, payload_off, s_pd, s_ff, f):
-        import gravity_fit as GF
+        from arm_tests import gravity_fit as GF
         self.GF, self.truth, self.data = GF, truth, truth.createData()
         self.off, self.s_pd, self.s_ff, self.f = payload_off, s_pd, s_ff, f
         self.kp, self.kd = KP.copy(), KD.copy()
@@ -2189,7 +2199,7 @@ class _SimProbe(GravityProbe):
 
 
 def sysid_selftest(seeds=range(10)) -> int:
-    import gravity_fit as GF
+    from arm_tests import gravity_fit as GF
     plan = make_plan(verbose=False)
     poses = np.array(plan["poses"])
     res = [GF.selftest(poses, KP, KD, JOINT_LOW, JOINT_HIGH, seed=s, verbose=(s == 0))
@@ -2226,7 +2236,7 @@ def main() -> int:
     ap.add_argument("--analyze", metavar="NPZ",
                     help="offline: analyze + calibrate a collected .npz")
     ap.add_argument("--apply", action="store_true",
-                    help="with --analyze: write model/gravity_calib.json so arm_ff's "
+                    help="with --analyze: write arm/model/gravity_calib.json so arm_ff's "
                          "gravity comp uses the calibrated masses (only from a valid fit)")
     ap.add_argument("--plot-raw", metavar="NPZ",
                     help="offline: plot ONLY the logged per-pose data (torque, PD sag, "
@@ -2275,13 +2285,13 @@ def main() -> int:
                     help="six velocity gains; raise to damp comp-OFF buzz")
     ap.add_argument("--out", default=None, help="output .npz path for collection")
     ap.add_argument("--plan", action="store_true",
-                    help="sample, check and order the --record hold poses -> data/sysid_plan.json")
+                    help="sample, check and order the --record hold poses -> arm_tests/data/sysid_plan.json")
     ap.add_argument("--n-poses", type=int, default=24, help="--plan: poses in TCP_BOX")
     ap.add_argument("--n-ext", type=int, default=8, help="--plan: extended poses (TCP_BOX_EXT)")
     ap.add_argument("--seed", type=int, default=0, help="pose sampling seed")
     ap.add_argument("--record", metavar="LABEL",
                     help="collect holds for --fit (e.g. nophone / phone) -> "
-                         "data/sysid_<LABEL>_<time>.npz")
+                         "arm_tests/data/sysid_<LABEL>_<time>.npz")
     ap.add_argument("--payload", choices=("phone", "none"),
                     help="with --record: is the phone mounted")
     ap.add_argument("--ff", choices=("model", "both", "off"), default="model",
@@ -2374,14 +2384,14 @@ def main() -> int:
             probe.safe_return()  # watchdog-free; always brings the arm down
 
     if log is not None and len(log["q_meas"]):
-        out = args.out or time.strftime("data/grav_%Y%m%d_%H%M%S.npz")
+        out = args.out or os.path.join(DATA_DIR, time.strftime("grav_%Y%m%d_%H%M%S.npz"))
         save_log(out, log)
         print(f"[collect] saved {out}  ({len(log['q_meas'])} poses)")
         if not bool(log["complete"]):
             print(f"[collect] INCOMPLETE: {str(log['abort_reason'].item())}")
             print("[collect] partial log saved for diagnosis.")
             return 2
-        print(f"[collect] next: python verify_gravity.py --fit-scale {out}")
+        print(f"[collect] next: python -m arm_tests.verify_gravity --fit-scale {out}")
     return 0
 
 

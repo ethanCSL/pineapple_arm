@@ -23,10 +23,10 @@ import pinocchio
 NJ = 6
 GRAVITY_COLS = 4
 PAYLOAD_LINK = "phone_link"
-HERE = os.path.dirname(os.path.abspath(__file__))
-BASE_URDF = os.path.join(HERE, "model", "robot_iphumi17.urdf")
-CALIBRATED_URDF = os.path.join(HERE, "model", "robot_iphumi17_calibrated.urdf")
-TAU_CMD_PATH = os.path.join(HERE, "model", "tau_cmd_scale.json")
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_URDF = os.path.join(HERE, "arm", "model", "robot_iphumi17.urdf")
+CALIBRATED_URDF = os.path.join(HERE, "arm", "model", "robot_iphumi17_calibrated.urdf")
+TAU_CMD_PATH = os.path.join(HERE, "arm", "model", "tau_cmd_scale.json")
 JOINT_NAMES = ["arm_joint", "arm_base_joint", "upper_arm_joint",
                "fore_arm_joint", "5dof_joint", "gripper_case_joint"]
 

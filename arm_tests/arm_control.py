@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pinocchio
 
-import arm_ff
-import arm_ik
-import ee_traj as T
+from arm import arm_ff
+from arm import arm_ik
+from arm_tests import ee_traj as T
 
 NUM_MOTORS = T.NUM_ARM_DOF
 NX, NU = 2 * NUM_MOTORS, NUM_MOTORS
@@ -306,7 +307,7 @@ def report_tracking(q, q_ref, model, p_ee=None, label="tracking"):
             float(np.sqrt(np.mean(rot ** 2))))
 
 
-def _plot(plan, sim=None, out="ee_tracking.png"):
+def _plot(plan, sim=None, out=Path(__file__).resolve().parents[1] / "output" / "ee_tracking.png"):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -337,6 +338,7 @@ def _plot(plan, sim=None, out="ee_tracking.png"):
     axes[2].grid(alpha=0.3)
     fig.suptitle("EE trajectory reference" + ("" if sim is None else " + simulation"))
     fig.tight_layout()
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=110)
     plt.close(fig)
     print(f"[plot] wrote {out}")

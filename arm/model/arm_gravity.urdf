@@ -1,0 +1,345 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="pineappleV3">
+
+
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0.00743277 -0.00031002 0.0824108" rpy="0 0 0" />
+      <mass value="4.6" />
+      <inertia ixx="0.03542461" ixy="-5.543E-05" ixz="0.00267146" iyy="0.04154315" iyz="2.215E-05" izz="0.04752478" />
+    </inertial>
+    <visual>
+        <origin xyz="0 0 0" rpy="0 0 0" />
+        <geometry>
+          <mesh filename="../meshes/base_link.dae" scale="1 1 1" />
+        </geometry>
+    </visual>
+    <collision>
+      <origin xyz="-0.005 0 0.05" rpy="0 0 0" />
+      <geometry>
+        <box size="0.23 0.08 0.12" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.015 0 0.13" rpy="0 0 0" />
+      <geometry>
+        <box size="0.29 0.145 0.04" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0 0 0.17" rpy="0 0 0" />
+      <geometry>
+        <box size="0.13 0.13 0.04" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.0864 -0.1208 0.043" rpy="0 1.57 0" />
+      <geometry>
+        <cylinder length="0.05" radius="0.045" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.0864 0.1208 0.043" rpy="0 1.57 0" />
+      <geometry>
+        <cylinder length="0.05" radius="0.045" />
+      </geometry>
+    </collision>
+  </link>
+
+
+  
+  <joint name="arm_joint" type="revolute">
+    <parent link="base_link" />
+    <child link="arm_base" />
+    
+    <origin xyz="0.00095065 -0.00034599 0.192735" rpy="0 0 0" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.5708" upper="1.5708" effort="0" velocity="0" />
+  </joint>
+
+  <link name="arm_base">
+    <inertial>
+      <origin xyz="0.012893 -0.002405 0.025057" rpy="0 0 0" />
+      <mass value="0.254904" />
+      <inertia ixx="0.00040576" ixy="1.895e-05" ixz="-6.422e-05" iyy="0.00024781" iyz="1.82e-05" izz="0.00043057" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/arm_base.dae" scale="1 1 1" />
+      </geometry>
+    </visual>
+  </link>
+
+  <link name="upper_arm">
+    <inertial>
+      <origin xyz="-0.130016 0.040467 -0.005000" rpy="0 0 0" />
+      <mass value="1.080281" />
+      <inertia ixx="0.00081403561" ixy="-4.3505037e-05" ixz="3.6322926e-07" iyy="0.017397488" iyz="-8.0669886e-08" izz="0.017466474" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/upper_arm.dae" scale="1 1 1" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin xyz="-0.1427 0.03553 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.353 0.07 0.068" />
+      </geometry>
+    </collision>
+  </link>
+
+  <link name="fore_arm">
+    <inertial>
+      <origin xyz="0.165618 -0.030489 0.059308" rpy="0 0 0" />
+      <mass value="1.224902" />
+      <inertia ixx="0.0016020448" ixy="0.00010394329" ixz="-0.0016613603" iyy="0.014896819" iyz="5.9767394e-05" izz="0.014875503" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/fore_arm.dae" scale="1 1 1" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin xyz="0.1408 -0.0353 0.075" rpy="0 0 0" />
+      <geometry>
+        <box size="0.26 0.062 0.06" />
+      </geometry>
+    </collision>
+  </link>
+
+  <link name="5dof">
+    <inertial>
+      <origin xyz="0.076532 -0.037696 0.051858" rpy="0 0 0" />
+      <mass value="0.390503" />
+      <inertia ixx="0.00063600702" ixy="2.5670694e-06" ixz="-0.00025609078" iyy="0.00075367093" iyz="8.7479534e-06" izz="0.00078342544" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/5dof.dae" scale="1 1 1" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin xyz="0.079 -0.0323 0.07075" rpy="0 0 0" />
+      <geometry>
+        <box size="0.065 0.065 0.06" />
+      </geometry>
+    </collision>
+  </link>
+
+  <link name="6dof">
+    <inertial>
+      <origin xyz="0.018122 0.002639 -0.039431" rpy="0 0 0" />
+      <mass value="0.476909" />
+      <inertia ixx="0.000341627" ixy="-1.9838e-10" ixz="-3.2565e-06" iyy="0.000327886" iyz="2.2646e-10" izz="0.000302081" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/6dof.dae" scale="1 1 1" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin xyz="-0.002 0 -0.037" rpy="0 0 0" />
+      <geometry>
+        <box size="0.06 0.065 0.072" />
+      </geometry>
+    </collision>
+  </link>
+
+  <link name="gripper_case_link">
+    <inertial>
+      <origin xyz="0.053056 0.003418 0.004322" rpy="0 0 0" />
+      <mass value="0.600000" />
+      <inertia ixx="0.00082953" ixy="-3e-06" ixz="2.3265e-05" iyy="0.000517875" iyz="-6.165e-06" izz="0.00077307" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/gripper_case_link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.03 0 0.005" rpy="0 0 0" />
+      <geometry>
+        <box size="0.05 0.071 0.07" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="gripper_case_joint" type="revolute">
+    <origin xyz="0.0289999999999858 0 -0.0407499999999717" rpy="0 0 0" />
+    <parent link="6dof" />
+    <child link="gripper_case_link" />
+    <axis xyz="1 0 0" />
+    <limit lower="-1.57" upper="1.57" effort="10" velocity="30" />
+  </joint>
+  <link name="gripper_left_link">
+    <inertial>
+      <origin xyz="0.05844 0.00264813 -0.00147696" rpy="0 0 0" />
+      <mass value="0.10000000" />
+      <inertia ixx="0.00003123" ixy="-0.00000227" ixz="-0.00000644" iyy="0.00013365" iyz="-0.00000190" izz="0.00013922" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/gripper_left_link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.07805 0.006 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.1751 0.04 0.0376" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="gripper_left_joint" type="prismatic">
+    <origin xyz="0.0743999852684834 0.0602750061962686 -0.000100006520500351" rpy="0 0 0" />
+    <parent link="gripper_case_link" />
+    <child link="gripper_left_link" />
+    <axis xyz="0 1 0" />
+    <limit lower="0" upper="0.04" effort="1" velocity="0.01" />
+  </joint>
+  <link name="gripper_right_link">
+    <inertial>
+      <origin xyz="0.05844 -0.00264818 0.00164906" rpy="0 0 0" />
+      <mass value="0.10000000" />
+      <inertia ixx="0.00003124" ixy="0.00000227" ixz="0.00000643" iyy="0.00013366" iyz="-0.00000192" izz="0.00013921" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/gripper_right_link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.07805 -0.006 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.1751 0.04 0.0376" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="gripper_right_joint" type="prismatic">
+    <origin xyz="0.074399994923587 -0.0602749896221725 -0.00010000652049913" rpy="0 0 0" />
+    <parent link="gripper_case_link" />
+    <child link="gripper_right_link" />
+    <axis xyz="0 -1 0" />
+    <limit lower="-0.04" upper="0" effort="1" velocity="0.01" />
+  </joint>
+
+  <joint name="arm_base_joint" type="revolute">
+    <parent link="arm_base" />
+    <child link="upper_arm" />
+    <origin xyz="0.0392 -0.0355 0.052" rpy="0 0 0" />
+    <axis xyz="0 1 0" />
+    <limit lower="0" upper="3.1416" effort="0" velocity="0" />
+  </joint>
+
+  <joint name="upper_arm_joint" type="revolute">
+    <parent link="upper_arm" />
+    <child link="fore_arm" />
+    <origin xyz="-0.3 0.07082 0" rpy="0 0 0" />
+    <axis xyz="0 1 0" />
+    <limit lower="-3.1416" upper="0" effort="0" velocity="0" />
+  </joint>
+
+  <joint name="fore_arm_joint" type="revolute">
+    <parent link="fore_arm" />
+    <child link="5dof" />
+    <origin xyz="0.2698 -0.00295 0.075" rpy="0 0 0" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.5708" upper="1.7453" effort="0" velocity="0" />
+  </joint>
+
+  <joint name="5dof_joint" type="revolute">
+    <parent link="5dof" />
+    <child link="6dof" />
+    <origin xyz="0.08 -0.0328 0.04075" rpy="0 0 0" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.5708" upper="1.5708" effort="0" velocity="0" />
+  </joint>
+
+  
+  <link name="phone_mount_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <mass value="0.056" />
+      <inertia ixx="4.0e-05" ixy="0" ixz="0" iyy="2.0e-05" iyz="0" izz="4.0e-05" />
+    </inertial>
+    
+    <collision>
+      <origin xyz="0.0005 -0.0112 0.0149" rpy="0 0 0" />
+      <geometry><box size="0.0341 0.1597 0.0870" /></geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.0042 0.0298 -0.0215" rpy="0 0 0" />
+      <geometry><box size="0.0380 0.0574 0.0237" /></geometry>
+    </collision>
+  </link>
+  <joint name="phone_mount_joint" type="fixed">
+    <parent link="gripper_case_link" />
+    <child link="phone_mount_link" />
+    <origin xyz="0.0383 -0.0294 0.0702" rpy="0 0 0" />
+  </joint>
+  <link name="phone_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0.2618 0" />
+      <mass value="0.1891" />
+      <inertia ixx="0.000433754802259887" ixy="0.0" ixz="0.0" iyy="8.151598870056498e-05" iyz="0.0" izz="0.00035362768361581925" />
+    </inertial>
+    <collision>
+      <origin xyz="0.0008 -0.0023 -0.0005" rpy="0 0.2618 0" />
+      <geometry><box size="0.012 0.1468 0.0715" /></geometry>
+    </collision>
+  </link>
+  <joint name="phone_joint" type="fixed">
+    <parent link="gripper_case_link" />
+    <child link="phone_link" />
+    <origin xyz="0.04104 -0.03677 0.10319" rpy="0 0 0" />
+  </joint>
+  
+  <link name="main_camera" />
+  <joint name="main_camera_joint" type="fixed">
+    <parent link="gripper_case_link" />
+    <child link="main_camera" />
+    <origin xyz="0.05380 0.00090 0.12103" rpy="0 0.2618 0" />
+  </joint>
+  <link name="main_camera_optical" />
+  <joint name="main_camera_optical_joint" type="fixed">
+    <parent link="main_camera" />
+    <child link="main_camera_optical" />
+    <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708" />
+  </joint>
+  <link name="ultrawide_camera" />
+  <joint name="ultrawide_camera_joint" type="fixed">
+    <parent link="gripper_case_link" />
+    <child link="ultrawide_camera" />
+    <origin xyz="0.05380 0.02010 0.12103" rpy="0 0.2618 0" />
+  </joint>
+  <link name="ultrawide_camera_optical" />
+  <joint name="ultrawide_camera_optical_joint" type="fixed">
+    <parent link="ultrawide_camera" />
+    <child link="ultrawide_camera_optical" />
+    <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708" />
+  </joint>
+  
+  <link name="tcp" />
+  <joint name="tcp_joint" type="fixed">
+    <parent link="gripper_case_link" />
+    <child link="tcp" />
+    <origin xyz="0.2412 0 0" rpy="0 0 0" />
+  </joint>
+
+</robot>

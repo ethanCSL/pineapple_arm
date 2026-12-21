@@ -11,21 +11,23 @@ import argparse
 import sys
 import threading
 import time
+from pathlib import Path
 import traceback
 
 import numpy as np
 
-import arm_ff
-import arm_ik
-import ee_traj
-import joint_traj as J
+from arm import arm_defaults
+from arm import arm_ff
+from arm import arm_ik
+from arm_tests import ee_traj
+from arm_tests import joint_traj as J
 
 NUM_MOTORS = arm_ik.NUM_ARM_DOF  # 6
 DT = 0.005                       # 200 Hz, matching pineapple_arm.py and the hardware rate
 
 # This path relies on, rather than cancels, the hardware PD and its gain inflation.
-KP = np.array([20.0, 40.0, 40.0, 20.0, 20.0, 20.0])
-KD = np.array([0.5, 1.0, 1.0, 0.5, 0.5, 0.5])
+KP = np.array(arm_defaults.KP)
+KD = np.array(arm_defaults.KD)
 
 # ``--sim`` must include measured gain inflation to represent hardware stiffness.
 # Entries at 1.0 are unmeasured, not confirmed unity gains.
@@ -219,7 +221,7 @@ class SmoothMoveController:
 
         Routed through ``arm_ff.motor_tau``, which is mandatory: a raw joint torque
         over-drives arm_base by 5x and upper_arm by 3.3x (measured per joint,
-        model/tau_cmd_scale.json). This does NOT use an RNEA reference torque, so gravity is
+        arm/model/tau_cmd_scale.json). This does NOT use an RNEA reference torque, so gravity is
         applied exactly once.
         """
         if not (self.use_gravity or self.use_friction):
@@ -444,6 +446,7 @@ def _plot(t, q, dq, ddq, path, linear=None):
     ax[3].set_xlabel("t [s]")
     ax[0].set_title("jerk-limited quintic" + ("" if linear is None else " vs linear blend"))
     fig.tight_layout()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=120)
     print(f"[smooth] wrote {path}")
 
@@ -485,7 +488,7 @@ def _parse_args(argv=None):
                     help="--sim only: use the COMMANDED gains instead of the S-inflated "
                          "effective ones. Makes the rollout ~13x softer than the robot; "
                          "for isolating the profile from the servo, not for prediction.")
-    ap.add_argument("--plot", default="smooth_move.png")
+    ap.add_argument("--plot", default=Path(__file__).resolve().parents[1] / "output" / "smooth_move.png")
     ap.add_argument("--yes", action="store_true", help="skip the on-robot confirmation")
     args = ap.parse_args(argv)
 

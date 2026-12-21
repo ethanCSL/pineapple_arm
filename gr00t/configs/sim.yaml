@@ -1,0 +1,67 @@
+# client.py against dds_sim_robot.py on 5090 (i17 scene, --init-pose rest --gripper mit).
+dds:
+  domain: 1
+  net_interface: lo
+  motor_idx: [0, 1, 2, 3, 4, 5]  # arm joints in policy order -> SDK motor slot
+  gripper_motor: 6  # DM4310, MIT via GripperMIT; null: no gripper
+control_dt: 0.02  # WBC rate (training: 0.005 s x 4)
+state_timeout: 5.0  # s to wait for the first rt/lowstate
+state_stale_s: 0.1
+
+kinematics:
+  # MJCF base_link = URDF root + this (test_kinematics.py checks it on the i17 XML).
+  base_from_urdf: [-0.000951, 0.000346, -0.107735]
+
+joint_names: [arm_joint, arm_base_joint, upper_arm_joint, fore_arm_joint, 5dof_joint,
+              gripper_case_joint]
+
+sequence:
+  rest_q: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  rest_tol: 0.175  # 10 deg, as demo_replay.py
+  start_q: [0.004, 0.929, -1.486, 1.287, -0.003, 0.003]  # the policy's default pose
+  move_seconds: 4.0  # each PD move, rest <-> start
+  settle: {joint_tol: 0.05, joint_vel_tol: 0.1, timeout: 5.0}
+  handoff_seconds: 0.4  # PD <-> tracker crossfade
+  stable: {window: 1.0, pos_tol: 0.02, rot_tol: 0.1, joint_vel_tol: 0.2, timeout: 10.0}
+  align_seconds: 2.5
+  # Where GR00T starts; here the 1102 demo clip ep000 frame 0 at the training anchor.
+  gr00t_start_pose:
+    pos: [0.351603, -0.014015, 0.35]
+    quat_wxyz: [-0.947717, 0.028288, -0.317714, -0.009483]
+  final_hold_seconds: 1.0
+
+packet:  # TrajectoryPacketCfg of the fixed-arm task
+  horizon: 2.0
+  blend_time: 0.2
+  target_obs_times: [-0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06, 1.0]
+
+rl:
+  policy_path: /home/csl/mjlab/logs/rsl_rl/pineapple_v3_fixed_arm_mixed_iphone17/2026-12-21_11-54-00_d2_mass_com_cad_inertia/2026-12-21_11-54-00_d2_mass_com_cad_inertia.onnx
+  kps: [40.0, 40.0, 40.0, 25.0, 25.0, 25.0]  # training actuator gains
+  kds: [1.0, 1.0, 1.0, 0.5, 0.5, 0.5]
+  action_scale: 0.25
+  position_scale: 10.0
+  orientation_scale: 1.5
+
+ik:  # IkTracker: arm_ik + arm_defaults gains + arm_ff gravity
+  max_joint_speed: 3.0  # rad/s per joint
+  max_ik_failures: 10  # consecutive ticks
+
+speed: 1.0
+gr00t:
+  host: 127.0.0.1
+  port: 5557
+  timeout_ms: 2000
+  action_step: 0.1  # 10 Hz chunks
+  action_horizon: 20
+  update_period: 0.5
+  max_packet_age: 1.0
+  gripper_threshold: 0.06  # predicted width (m) below which the gripper closes
+  tail: 2.0  # keep tracking this long after the last replay frame (s)
+  fake_latency: 0.05
+
+smoke:
+  replay: /home/csl/Isaac-GR00T/examples/rebot_rs_pick_place/outputs/replay/iphumi_1102_direct_ep000.npz
+live:
+  task: Pick up the yellow cube and place it in the box.
+  duration: 30.0

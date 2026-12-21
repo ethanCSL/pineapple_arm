@@ -14,9 +14,9 @@ from __future__ import annotations
 import numpy as np
 import pinocchio
 
-import arm_ff
-import arm_ik
-import ee_traj
+from arm import arm_ff
+from arm import arm_ik
+from arm_tests import ee_traj
 
 NUM_ARM_DOF = ee_traj.NUM_ARM_DOF  # 6
 
