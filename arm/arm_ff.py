@@ -96,9 +96,9 @@ def drop_link_mass(link):
     print(f"[arm_ff] gravity model without {link}")
 
 
-# Motor limits [N*m]. j0 is deliberately held below its DM-4340 rating; feedforward
+# Motor limits [N*m]. j0 is a DM4310 (7 N*m peak) since 2026-12; feedforward
 # leaves headroom for feedback. Some controllers also derive cost weights from this table.
-TAU_LIMIT = np.array([10.0, 27.0, 27.0, 10.0, 7.0, 7.0])
+TAU_LIMIT = np.array([7.0, 27.0, 27.0, 10.0, 7.0, 7.0])
 FF_CLAMP_FRAC = 0.8  # leaves headroom for the PD term
 
 # Commanded-torque calibration

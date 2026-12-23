@@ -25,7 +25,7 @@ JOINT_MARGIN = 0.05
 
 # Leave feedback headroom when validating a reference.
 DQ_REF_MAX = np.full(NUM_ARM_DOF, 2.0)                       # rad/s
-TAU_REF_MAX = np.array([27.0, 27.0, 27.0, 7.0, 7.0, 7.0])    # N*m (motor limits)
+TAU_REF_MAX = np.array([7.0, 27.0, 27.0, 7.0, 7.0, 7.0])    # N*m (motor limits)
 TAU_REF_FRAC = 0.7   # leave headroom for the feedback correction
 
 _GRIPPER_FINGER_JOINTS = ("gripper_left_joint", "gripper_right_joint")

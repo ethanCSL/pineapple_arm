@@ -38,7 +38,7 @@ KD_HOLD = np.array([0.5, 1.0, 1.0, 0.5, 0.5, 0.5])
 KD_DRAG = np.array([0.2, 0.2, 0.2, 0.1, 0.1, 0.1])
 
 # Live safety limits (same basis as verify_gravity.py / arm_control.py).
-MOTOR_TAU_LIMIT = arm_ff.TAU_LIMIT                  # [27,27,27,7,7,7]
+MOTOR_TAU_LIMIT = arm_ff.TAU_LIMIT                  # [7,27,27,10,7,7]
 SAFETY_TAU = 0.90 * MOTOR_TAU_LIMIT
 DQ_LIMIT = np.full(NUM_MOTORS, 10.0)                 # rad/s hard abort ceiling
 

@@ -47,7 +47,7 @@ KP = np.array([20.0, 40.0, 40.0, 20.0, 20.0, 20.0])
 KD = np.array([0.5, 1.0, 1.0, 0.5, 0.5, 0.5])
 
 # Live safety limits (shared motor torque and velocity limits).
-MOTOR_TAU_LIMIT = np.array([27.0, 27.0, 27.0, 7.0, 7.0, 7.0])
+MOTOR_TAU_LIMIT = np.array([7.0, 27.0, 27.0, 7.0, 7.0, 7.0])
 SAFETY_TAU = 0.90 * MOTOR_TAU_LIMIT
 FF_LIMIT = 0.6 * MOTOR_TAU_LIMIT  # cap on the --record feedforward
 RAMP_SPEED = 0.25  # rad/s, peak speed of the fastest joint during --record moves

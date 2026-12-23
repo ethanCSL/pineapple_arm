@@ -54,6 +54,29 @@ MJLAB_ROOT = Path(os.environ.get("MJLAB_ROOT", Path.home() / "mjlab"))
 # use them only for the --mujoco feedforward, and update them if the scene changes.
 SIM_ARMATURE = np.array([0.0278, 0.0281, 0.0281, 0.00173, 0.00173, 0.00173])   # kg m^2
 SIM_DAMPING = np.array([0.34, 0.29122, 0.29122, 0.03013, 0.03013, 0.03013])   # N m s/rad
+# Robot model error (--hw-comp), identified 2026-12-23 from recorded moves with the phone on.
+# need = HW_GRAV @ [sin a1, cos a1, sin a2, cos a2, sin a3, cos a3]          gravity correction
+#        + sign(dq) * (HW_FRIC + HW_FRIC_LOAD * |gravity|) + HW_VISC * dq    friction
+# a1 = q1, a2 = q1 + q2, a3 = q1 + q2 + q3 are the link pitches. Re-identify after changing
+# the payload.
+HW_GRAV = np.array([
+    [0.000, 0.000, 0.000, 0.000, 0.000, 0.000],
+    [-0.231, 0.451, -0.023, 0.147, -0.128, 0.163],
+    [0.000, 0.000, 1.484, -1.808, -3.269, 0.590],
+    [0.000, 0.000, 0.000, 0.000, -0.642, -0.010],
+    [0.000, 0.000, 0.000, 0.000, 0.000, 0.000],
+    [0.000, 0.000, 0.000, 0.000, 0.000, 0.000]])
+HW_GRAV_MAX = np.array([0.0, 1.5, 3.0, 0.5, 0.0, 0.0])         # N m
+HW_FRIC = np.array([0.115, -0.002, 1.847, 0.097, 0.090, 0.000])
+HW_FRIC_LOAD = np.array([0.000, 0.158, 0.000, 0.000, 0.000, 0.000])
+HW_VISC = np.array([0.630, 0.552, -0.267, 0.208, 0.160, 0.000])           # N m s/rad
+# Stiffer PD than arm_defaults, for this script only: stick-slip error scales with 1 / KP.
+HW_KP = np.array([50.0, 100.0, 100.0, 35.0, 20.0, 20.0])
+HW_KD = np.array([2.0, 3.0, 3.0, 0.8, 0.5, 0.5])
+HW_FRIC_EPS = 0.03                                             # rad/s
+# Integral torque: KI = HW_KI * arm_defaults KP, clamped. Higher KI hunts against stiction.
+HW_KI = 1.0                                                    # 1/s
+HW_I_MAX = np.array([2.0, 5.0, 5.0, 1.5, 1.0, 1.0])            # N m
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
 SAFE_RETURN_S = 3.0
 
@@ -120,13 +143,26 @@ def plan_to_poses(q_start, poses, rpy=None, dt=DT, duration=None, caps=None,
     return t, q, dq, ddq
 
 
-def dynamic_torque(q_ref, dq_ref, ddq_ref):
-    """Gravity-free joint torque the SIMULATED arm needs along a reference -> (n, 6).
+def hw_gravity(q):
+    """Identified correction to the gravity model of the real arm -> (6,) N m."""
+    a = np.cumsum(q[1:4])
+    return np.clip(HW_GRAV @ np.stack([np.sin(a), np.cos(a)], 1).ravel(),
+                   -HW_GRAV_MAX, HW_GRAV_MAX)
+
+
+def hw_friction(q_ref, dq_ref):
+    """Friction torque of the real arm along the reference motion -> (6,) N m."""
+    coulomb = HW_FRIC + HW_FRIC_LOAD * np.abs(arm_ff.gravity_torque(q_ref))
+    return coulomb * np.tanh(dq_ref / HW_FRIC_EPS) + HW_VISC * dq_ref
+
+
+def dynamic_torque(q_ref, dq_ref, ddq_ref, sim_joints=True):
+    """Gravity-free joint torque the arm needs along a reference -> (n, 6).
 
     Link inertia + Coriolis, plus the scene's rotor inertia and viscous damping.
 
     Gravity is subtracted because the controller already compensates it at the measured q.
-    Coulomb friction is left out. SIM_* are scene values, so do not use this on the robot.
+    Coulomb friction is left out. SIM_* are scene values: pass sim_joints=False on the robot.
     """
     import pinocchio
 
@@ -140,6 +176,8 @@ def dynamic_torque(q_ref, dq_ref, ddq_ref):
         v[:NUM_MOTORS], a[:NUM_MOTORS] = dq_ref[k], ddq_ref[k]
         full = pinocchio.rnea(model, data, q, v, a).copy()
         out[k] = (full - pinocchio.rnea(model, data, q, zero, zero))[:NUM_MOTORS]
+    if not sim_joints:
+        return out
     return (out + SIM_ARMATURE * np.asarray(ddq_ref, float)
             + SIM_DAMPING * np.asarray(dq_ref, float))
 
@@ -185,6 +223,8 @@ class SmoothMoveController:
         self._qtau = np.zeros(NUM_MOTORS)
         self._stamp = None            # None until the first rt/lowstate arrives
         self._trip = np.zeros(NUM_MOTORS, dtype=int)
+        self._integral = np.zeros(NUM_MOTORS)   # N m, see follow(hw_comp=True)
+        self._held = np.zeros(NUM_MOTORS)       # N m, integral + gravity correction in use
         self._published = False       # gates safe_return; see there for why
 
         self.lowcmd_publisher = ChannelPublisher("rt/lowcmd", LowCmd_)
@@ -288,7 +328,40 @@ class SmoothMoveController:
 
     # -- execution --------------------------------------------------------- #
 
-    def follow(self, t, q_ref, dq_ref, watchdog=True, tau_dyn=None):
+    def engage(self, ramp=1.0, settle=0.7, hold=0.3, max_shift=0.2):
+        """Take the arm's weight gradually, then hold it wherever it settled.
+
+        Applying full gravity feedforward in one tick kicks the folded arm off its rest
+        (0.06 rad in 40 ms on upper_arm), and stiction then keeps that offset for seconds.
+        Plan the move from the pose measured AFTER this returns.
+        """
+        q0 = J.clip_to_limits(self.snapshot()[0])
+        kp, kd = self.kp, self.kd
+        n_ramp, n_settle, n_hold = (int(round(x / self.dt)) for x in (ramp, settle, hold))
+        q_des, zero = q0.copy(), np.zeros(NUM_MOTORS)
+        t0 = time.perf_counter()
+        try:
+            for k in range(n_ramp + n_settle + n_hold):
+                q, dq, tau, stamp = self.snapshot()
+                self._watchdog(q, dq, tau, stamp, time.perf_counter())
+                if np.any(np.abs(q - q0) > max_shift):
+                    raise TrackingAbort(f"arm moved {np.round(q - q0, 3)} rad while engaging")
+                gain = min(1.0, (k + 1) / n_ramp)
+                if n_ramp <= k < n_ramp + n_settle:
+                    w = (k + 1 - n_ramp) / n_settle
+                    q_des = (1.0 - w) * q0 + w * q
+                self.kp = kp * gain
+                self._held = gain * hw_gravity(q_des)
+                self._write(q_des, zero, gain * self.feedforward(q, zero)
+                            + arm_ff.motor_tau(self._held))
+                sleep = (k + 1) * self.dt - (time.perf_counter() - t0)
+                if sleep > 0:
+                    time.sleep(sleep)
+        finally:
+            self.kp = kp
+        self._integral[:] = 0.0
+
+    def follow(self, t, q_ref, dq_ref, watchdog=True, tau_dyn=None, hw_comp=False):
         """Stream a planned trajectory at 1/dt Hz. -> log dict.
 
         Paced against the TRAJECTORY clock, not per-iteration, so the motion cannot drift
@@ -299,6 +372,8 @@ class SmoothMoveController:
 
         ``tau_dyn`` is an optional gravity-free joint torque per sample (see
         ``dynamic_torque``), added to the gravity feedforward before the command clamp.
+        ``hw_comp`` adds friction feedforward and the clamped integral torque. Without it
+        any integral left from the previous move fades out over this one.
         """
         n = len(t)
         log = {k: np.zeros((n, NUM_MOTORS)) for k in
@@ -310,6 +385,7 @@ class SmoothMoveController:
         log["overrun_ms"] = 0.0
 
         recorded = 0
+        fade_from = self._held.copy()
         t0 = time.perf_counter()
         try:
             for k in range(n):
@@ -329,6 +405,19 @@ class SmoothMoveController:
                 if tau_dyn is not None:
                     lim = arm_ff.FF_CLAMP_FRAC * arm_ff.TAU_LIMIT
                     tau_cmd = np.clip(tau_cmd + arm_ff.motor_tau(tau_dyn[k]), -lim, lim)
+                if hw_comp:
+                    self._integral = np.clip(
+                        self._integral + HW_KI * np.asarray(KP) * (q_ref[k] - q) * self.dt,
+                        -HW_I_MAX, HW_I_MAX)
+                    self._held = self._integral + hw_gravity(q_ref[k])
+                    friction = hw_friction(q_ref[k], dq_ref[k])
+                else:
+                    self._integral[:] = 0.0
+                    self._held = fade_from * (1.0 - (k + 1) / n)
+                    friction = 0.0
+                lim = arm_ff.FF_CLAMP_FRAC * arm_ff.TAU_LIMIT
+                tau_cmd = np.clip(tau_cmd + arm_ff.motor_tau(self._held + friction),
+                                  -lim, lim)
                 self._write(q_ref[k], dq_ref[k], tau_cmd)
 
                 log["q"][k] = q
@@ -622,9 +711,13 @@ def _parse_args(argv=None):
                          f"(domain {SIM_DOMAIN}, never the hardware's), then plot the error")
     ap.add_argument("--headless", action="store_true",
                     help="--mujoco only: no viewer window")
+    ap.add_argument("--hw-comp", action=argparse.BooleanOptionalAction, default=None,
+                    help="gravity correction, friction feedforward, clamped integral and stiffer PD "
+                         "identified on the robot; "
+                         "default on for the robot, off for --mujoco")
     ap.add_argument("--no-dyn-ff", action="store_true",
                     help="--mujoco only: gravity feedforward alone, without the inertial/"
-                         "Coriolis/damping term (the robot never gets that term)")
+                         "Coriolis/damping term")
     ap.add_argument("--compare-linear", action="store_true",
                     help="overlay pineapple_arm.py's linear blend -- the anti-jerk claim")
     ap.add_argument("--mass-scale", type=float, default=1.15,
@@ -728,6 +821,14 @@ def main(argv=None):
             q_start = controller.snapshot()[0]
             print(f"[smooth] measured start q = {np.round(q_start, 4).tolist()}")
 
+        hw_comp = not offline and (not args.mujoco if args.hw_comp is None
+                                   else args.hw_comp)
+        if hw_comp:
+            controller.kp, controller.kd = HW_KP.copy(), HW_KD.copy()
+            controller.engage()
+            q_start = controller.snapshot()[0]
+            print(f"[smooth] engaged at q = {np.round(q_start, 4).tolist()}")
+
         t, q, dq, ddq = plan_to_poses(q_start, poses, rpy=args.rpy, dt=args.dt,
                                       duration=args.duration, caps=caps, model=model)
         eff = {"dq_max": J.DQ_MAX, "ddq_max": J.DDQ_MAX, "jerk_max": J.JERK_MAX, **caps}
@@ -769,9 +870,11 @@ def main(argv=None):
                           title=f"pinocchio rollout, plant mass x{args.mass_scale}")
             return 0
 
-        # Simulation only: untested on the robot, whose feedforward stays gravity-only.
-        tau_dyn = dynamic_torque(q, dq, ddq) if args.mujoco and not args.no_dyn_ff else None
-        log = controller.follow(t, q, dq, tau_dyn=tau_dyn)
+        if args.mujoco:
+            tau_dyn = None if args.no_dyn_ff else dynamic_torque(q, dq, ddq)
+        else:
+            tau_dyn = dynamic_torque(q, dq, ddq, sim_joints=False) if hw_comp else None
+        log = controller.follow(t, q, dq, tau_dyn=tau_dyn, hw_comp=hw_comp)
         track_log = log
         report_tracking(log)
         return 0 if log["complete"] else 2
