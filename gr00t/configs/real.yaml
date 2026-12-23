@@ -56,7 +56,8 @@ gr00t:
   action_horizon: 20
   update_period: 0.5
   max_packet_age: 1.0
-  gripper_threshold: 0.06  # predicted width (m) below which the gripper closes
+  continuous_gripper: true
+  initial_gripper_width: 0.087086654
   tail: 2.0  # keep tracking this long after the last replay frame (s)
   fake_latency: 0.05
 

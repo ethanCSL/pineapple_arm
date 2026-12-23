@@ -58,7 +58,7 @@ class Sequencer:
         self.gate = StabilityGate(cfg["stable"], buffer.dt)
         self.phase, self.t_phase = "WAIT_STATE", 0.0
         self.stop_reason, self.target_now = None, None
-        self.gripper_width, self.extra = OPEN_WIDTH, []
+        self.gripper_width, self.extra = episode.width, []
         self.measured_width = OPEN_WIDTH  # set by the caller each tick
         self._stop = False
 

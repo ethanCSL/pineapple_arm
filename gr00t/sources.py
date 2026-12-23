@@ -136,10 +136,14 @@ class Episode:
         self.step = cfg["action_step"] / speed  # wall seconds per chunk step
         self.period = math.ceil(cfg["update_period"] / dt - 1e-6)
         self.max_age = round(cfg["max_packet_age"] / dt)
-        self.threshold = cfg["gripper_threshold"]
+        self.continuous = cfg.get("continuous_gripper", False)
+        self.threshold = 0.0 if self.continuous else cfg["gripper_threshold"]
         self.tail = cfg["tail"]
         self.pending, self.packets = [], []  # [arrival or None, state9, info]
-        self.gripper_plan, self.width = None, OPEN_WIDTH
+        self.gripper_plan = self.next_gripper_plan = None
+        self.width = float(cfg.get("initial_gripper_width", OPEN_WIDTH))
+        if not self.threshold < self.width <= OPEN_WIDTH:
+            raise ValueError("initial_gripper_width must exceed gripper_threshold and be <= 0.095 m")
 
     def start(self, now, ticks, tcp_pos, tcp_rot):
         self.t0, self.next_capture = now, ticks
@@ -174,7 +178,10 @@ class Episode:
                 out.append(chunk_to_packet(
                     state9, info["chunk"], info["stamp"], info["tcp_pos"], info["tcp_rot"],
                     buffer.dt, horizon=(buffer.count - 1) * buffer.dt, step=self.step))
-                self.gripper_plan = (info["stamp"], np.asarray(info["widths"]))
+                widths = np.asarray(info["widths"])
+                if self.continuous:
+                    widths = np.r_[info["initial_width"], widths]
+                self.next_gripper_plan = (info.get("width_stamp", info["stamp"]), widths)
             self.packets.append(entry)
         return out
 
@@ -185,6 +192,12 @@ class Episode:
             obs, state9 = self.source.observe(frame, tcp_pos, tcp_rot, width)
             info = {"stamp": buffer.ticks, "frame": int(frame),
                     "tcp_pos": np.array(tcp_pos), "tcp_rot": tcp_rot}
+            if self.continuous:
+                info["initial_width"] = float(obs[2][9])
+                if isinstance(self.source, ReplaySource):
+                    # At half speed a capture can fall between two recorded frames.
+                    offset = frame / self.source.fps - (now - self.t0)
+                    info["width_stamp"] = buffer.ticks + offset / self.dt
             self.pending.append([None, state9, info])
             self.predictor.request(buffer.ticks, obs, frame)
             self.next_capture = buffer.ticks + self.period
@@ -193,13 +206,22 @@ class Episode:
                 if item[2]["stamp"] == stamp and item[0] is None:
                     item[2].update(chunk=chunk, widths=widths, error=error, rtt=rtt)
                     item[0] = buffer.ticks + 1
+        # A rounded replay frame can still be in the future when its packet arrives.
+        if self.next_gripper_plan is not None and buffer.ticks >= self.next_gripper_plan[0]:
+            self.gripper_plan, self.next_gripper_plan = self.next_gripper_plan, None
         if self.gripper_plan is not None:
             # Width k is due (k + 1) steps after capture, like pose knot k + 1.
             stamp, widths = self.gripper_plan
-            age = min(buffer.ticks - stamp, buffer.count - 1) * self.dt
-            index = min(int(age / self.step + 1e-9) - 1, len(widths) - 1)
-            if index >= 0:
-                self.width = CLOSED_WIDTH if widths[index] < self.threshold else OPEN_WIDTH
+            age = (buffer.ticks - stamp) * self.dt
+            if self.continuous:
+                # Knot zero is the observed gap at capture, followed by the 10 Hz predictions.
+                target = np.interp(age / self.step, np.arange(len(widths)), widths)
+                self.width = float(np.clip(target, CLOSED_WIDTH, OPEN_WIDTH))
+            else:
+                index = min(int(min(age, (buffer.count - 1) * self.dt) / self.step + 1e-9) - 1,
+                            len(widths) - 1)
+                if index >= 0:
+                    self.width = CLOSED_WIDTH if widths[index] < self.threshold else OPEN_WIDTH
 
     def outstanding(self):
         return sum(1 for p in self.pending if p[0] is None)

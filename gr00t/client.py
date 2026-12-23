@@ -83,8 +83,14 @@ def main():
                     arm_defaults.KP, arm_defaults.KD)
 
     d = cfg["dds"]
+    gripper = None
+    if d["gripper_motor"] is not None:
+        if g.get("continuous_gripper", False) and d["domain"] == 31:
+            from sim_gripper import SimGripper
+            gripper = SimGripper(d, clock=time.monotonic)
+        else:
+            gripper = GripperMIT(clock=time.monotonic)
     io = RobotIO(d["domain"], d["net_interface"], d["motor_idx"])
-    gripper = GripperMIT(clock=time.monotonic) if d["gripper_motor"] is not None else None
     if gripper is not None and d["gripper_motor"] != 6:
         raise ValueError("GripperMIT writes motor slot 6")
 

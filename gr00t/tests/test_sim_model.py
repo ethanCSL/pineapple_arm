@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, os.path.expanduser("~/mjlab/scripts/sim2sim"))
+from sim_gripper import SimGripper  # noqa: E402
 from dds_sim_robot import MitGripper  # noqa: E402
 from arm.gripper_mit import GripperMIT, width_m  # noqa: E402
 from kinematics import ArmKinematics  # noqa: E402
@@ -75,7 +76,7 @@ def grip_scene(cube):
     return model, data
 
 
-def squeeze(cube, seconds=12.0):
+def squeeze(cube, seconds=12.0, factory=GripperMIT, targets=None):
     """GripperMIT closing on the emulated DM4310; returns (widths, contact, fault)."""
     model, data = grip_scene(cube)
     arm = [model.actuator(j.replace("_joint", "")).id for j in JOINTS]
@@ -84,7 +85,7 @@ def squeeze(cube, seconds=12.0):
     jnt = model.actuator_trnid[act, 0]
     mit = MitGripper(model, act, model.jnt_qposadr[jnt], model.jnt_dofadr[jnt])
     clock = [0.0]
-    grip = GripperMIT(clock=lambda: clock[0])
+    grip = factory(clock=lambda: clock[0])
     cmd, state = unitree_go_msg_dds__LowCmd_(), unitree_go_msg_dds__LowState_()
     home = data.qpos[arm_q].copy()
     widths = []
@@ -92,7 +93,7 @@ def squeeze(cube, seconds=12.0):
         q, dq = mit.state(data)
         s = state.motor_state[6]
         s.q, s.dq, s.tau_est, s.mode = float(q), float(dq), mit.tau, 1
-        grip.set_target(0.095 if k * 0.02 < 1.0 else 0.0)
+        grip.set_target(targets[k] if targets is not None else (0.095 if k * 0.02 < 1.0 else 0.0))
         grip.fill(cmd, (state, clock[0]))
         c = cmd.motor_cmd[6]
         for _ in range(4):
@@ -118,3 +119,25 @@ def test_gripper_closes_empty_without_fault():
     widths, contact, fault = squeeze(None, seconds=25.0)
     assert fault is None
     assert widths[-1] < 0.01  # sim fingers bottom out at a 4.6 mm gap
+
+
+def test_sim_speed_isolation():
+    sim = SimGripper(CFG["dds"], clock=time.monotonic)
+    assert sim.speed == GripperMIT().speed == 0.3
+    with pytest.raises(ValueError):
+        GripperMIT(speed=2.0)
+    for domain, interface in [(1, "lo"), (31, "eth0")]:
+        with pytest.raises(ValueError):
+            SimGripper({"domain": domain, "net_interface": interface}, clock=time.monotonic)
+
+
+@pytest.mark.parametrize("cube", [None, 0.05])
+def test_sim_close_release(cube):
+    from functools import partial
+
+    times = np.arange(1500) * 0.02
+    targets = np.interp(times, [0, 2, 14, 16, 28], [0.087, 0.087, 0.026, 0.026, 0.087])
+    widths, contact, fault = squeeze(cube, 30, partial(SimGripper, CFG["dds"]), targets)
+    assert fault is None
+    assert widths[750] == pytest.approx(0.049 if cube else 0.026, abs=0.003)
+    assert widths[-1] == pytest.approx(0.087, abs=0.002)

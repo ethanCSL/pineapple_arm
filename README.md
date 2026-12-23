@@ -17,6 +17,13 @@ Use pineapple_deploy on the 5090 and rl on the Pi. The Pi also needs
 - `output/` contains local results, ignored by Git. Preserve incidents/.
   GR00T defaults to output/gr00t/runs/<timestamp>/.
 
+## Simulation gripper
+
+Use `--dds-domain 31 --init-pose rest --gripper mit` with dds_sim_robot.py.
+The sim client defaults to 0.5x and interpolates predicted gaps on the control clock. SimGripper
+uses simulation-only gains on loopback. Both configs use continuous gap control
+with the original MIT rate (0.3 rad/s). The real config keeps domain 1 and hardware gains.
+
 ## Offline checks
 
 ```sh
