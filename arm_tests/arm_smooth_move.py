@@ -55,10 +55,12 @@ MJLAB_ROOT = Path(os.environ.get("MJLAB_ROOT", Path.home() / "mjlab"))
 SIM_ARMATURE = np.array([0.0278, 0.0281, 0.0281, 0.00173, 0.00173, 0.00173])   # kg m^2
 SIM_DAMPING = np.array([0.34, 0.29122, 0.29122, 0.03013, 0.03013, 0.03013])   # N m s/rad
 # Robot model error (--hw-comp), identified 2026-12-23 from recorded moves with the phone on.
-# need = HW_GRAV @ [sin a1, cos a1, sin a2, cos a2, sin a3, cos a3]          gravity correction
+# need = HW_GRAV @ [sin a1, cos a1, sin a2, cos a2, sin a3, cos a3]          pose term
 #        + sign(dq) * (HW_FRIC + HW_FRIC_LOAD * |gravity|) + HW_VISC * dq    friction
 # a1 = q1, a2 = q1 + q2, a3 = q1 + q2 + q3 are the link pitches. Re-identify after changing
-# the payload.
+# the payload. The pose term is only valid while tracking: on the static holds of 2026-12-18
+# it is WORSE than arm_gravity.urdf alone (upper_arm 2.2 vs 1.3 N m), so do not move it into
+# arm_ff or arm_drag.
 HW_GRAV = np.array([
     [0.000, 0.000, 0.000, 0.000, 0.000, 0.000],
     [-0.231, 0.451, -0.023, 0.147, -0.128, 0.163],
@@ -144,7 +146,10 @@ def plan_to_poses(q_start, poses, rpy=None, dt=DT, duration=None, caps=None,
 
 
 def hw_gravity(q):
-    """Identified correction to the gravity model of the real arm -> (6,) N m."""
+    """Pose-dependent torque needed while tracking, on top of the gravity model -> (6,) N m.
+
+    Not a gravity-model fix: see HW_GRAV.
+    """
     a = np.cumsum(q[1:4])
     return np.clip(HW_GRAV @ np.stack([np.sin(a), np.cos(a)], 1).ravel(),
                    -HW_GRAV_MAX, HW_GRAV_MAX)
@@ -712,7 +717,7 @@ def _parse_args(argv=None):
     ap.add_argument("--headless", action="store_true",
                     help="--mujoco only: no viewer window")
     ap.add_argument("--hw-comp", action=argparse.BooleanOptionalAction, default=None,
-                    help="gravity correction, friction feedforward, clamped integral and stiffer PD "
+                    help="pose and friction feedforward, clamped integral and stiffer PD "
                          "identified on the robot; "
                          "default on for the robot, off for --mujoco")
     ap.add_argument("--no-dyn-ff", action="store_true",

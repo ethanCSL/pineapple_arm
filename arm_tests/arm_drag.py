@@ -27,6 +27,7 @@ from arm_tests.arm_control import check_gains
 
 NUM_MOTORS = 6
 DT = 0.005  # 200 Hz, matches pineapple_arm.py
+SOFT_START_S = 1.0  # full gravity torque in one tick kicks the folded arm off its rest
 JOINT_NAMES = VG.JOINT_NAMES
 JOINT_LOW, JOINT_HIGH = T.JOINT_LOW, T.JOINT_HIGH
 # Home rests on two exact limits; an inset would create a large PD command at rest.
@@ -267,6 +268,7 @@ class DragController:
         self.abort_reason = ""
         self._release = False
         self._settled = self._fade = self._zero_ticks = 0
+        self._soft_n = self._soft_k = 0        # soft-start ticks: total, done
         self._released = threading.Event()
         self._homed = threading.Event()        # set when a homing ramp completes
         self.is_running = False
@@ -599,6 +601,10 @@ class DragController:
         if self._release and self._homed.is_set() and self.state == "hold":
             scale = self._release_scale(qk, dqk)
             kp, kd, tau = kp * scale, kd * scale, tau * scale
+        if self._soft_k < self._soft_n:
+            self._soft_k += 1
+            gain = self._soft_k / self._soft_n
+            kp, tau = kp * gain, tau * gain
         self._write(q_des, kp, kd, tau)
         if self._zero_ticks >= max(3, int(0.10 / self.dt)):
             self._released.set()
@@ -662,6 +668,7 @@ class DragController:
         self.is_running = True
         qk = self.snapshot()[0]
         self.hold_q = qk.copy()
+        self._soft_n, self._soft_k = max(1, int(round(SOFT_START_S / self.dt))), 0
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -1424,6 +1431,20 @@ def _test_engage_at_home():
     return ok
 
 
+def _test_soft_start():
+    """start() must bring kp and gravity torque up from ~zero, then leave them alone."""
+    still = (np.zeros(NUM_MOTORS), np.zeros(NUM_MOTORS), np.zeros(NUM_MOTORS))
+    ctl = _FakeDrag([still], dt=DT)
+    ctl._soft_n = 10
+    for _ in range(12):
+        ctl._tick()
+    g = arm_ff.gravity_torque(np.zeros(NUM_MOTORS))
+    want = [min(1.0, (k + 1) / 10) for k in range(12)]
+    return _check("soft start ramps kp and gravity torque",
+                  all(np.allclose(s[3], w * g) and np.allclose(s[1], w * ctl.kp_hold)
+                      and np.allclose(s[2], ctl.kd_hold) for s, w in zip(ctl.sent, want)))
+
+
 def _test_barrier():
     """Zero at rest everywhere legal; spring only past a stop; damping outward only."""
     zero = np.zeros(NUM_MOTORS)
@@ -1883,6 +1904,7 @@ def selftest():
     ok = _test_resolve()
     ok = _test_engage_and_catch() and ok
     ok = _test_engage_at_home() and ok
+    ok = _test_soft_start() and ok
     ok = _test_catch_discriminates() and ok
     ok = _test_homing() and ok
     ok = _test_rest_release() and ok

@@ -756,8 +756,8 @@ def _gravity_regressor(q_arm):
     """Rows 0..5 of pinocchio's joint-torque regressor at (q, v=0, a=0), so that
     ``Y @ phi = g(q)``. Returns the full (6, 10*nbodies) matrix."""
     import pinocchio
-    from arm import arm_ik
-    model, data = arm_ik.IK_MODEL, arm_ik.IK_DATA
+    from arm import arm_ff, arm_ik
+    model, data = arm_ff.GRAV_MODEL, arm_ff.GRAV_DATA   # what the fitted scales act on
     q = arm_ik.mj_arm_to_pin(q_arm)
     zero = np.zeros(model.nv)
     Y = pinocchio.computeJointTorqueRegressor(model, data, q, zero, zero)
@@ -768,8 +768,8 @@ def _nominal_link_params():
     """Per arm link: (column indices into the full regressor, nominal gravity
     params phi0 = [m, m*cx, m*cy, m*cz]). Scaling all four by ``s`` is exactly
     scaling that link's mass by ``s`` with its CoM held fixed."""
-    from arm import arm_ik
-    model = arm_ik.IK_MODEL
+    from arm import arm_ff
+    model = arm_ff.GRAV_MODEL
     per_link = []
     for b in ARM_LINKS:
         base = b * 10  # 10 standard inertial params per body
@@ -2004,7 +2004,7 @@ def selftest(perturb_link=2, mass_scale=1.3, reg=1e-2):
         tmp = tf.name
     loaded = arm_ff.load_gravity_calibration(tmp)
     os.unlink(tmp)
-    gmodel = pinocchio.buildModelFromUrdf(arm_ik.URDF_FILENAME)
+    gmodel = pinocchio.buildModelFromUrdf(arm_ff.GRAV_URDF)   # the model g_check uses
     arm_ff._apply_mass_scales(gmodel, loaded)
     gdata = gmodel.createData()
     g_overlay = np.array([
