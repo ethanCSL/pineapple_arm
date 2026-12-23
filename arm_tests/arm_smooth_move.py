@@ -8,6 +8,8 @@ from a state snapshot. The controller publishes both position and velocity refer
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -44,6 +46,15 @@ LIMIT_PENETRATION = 0.05                  # rad
 TRIP_SAMPLES = 3
 STATE_TIMEOUT = 0.1                       # s without rt/lowstate -> abort
 TRACK_ABORT = 0.35                        # rad of per-joint tracking error -> abort
+# --mujoco: simulator process on its own loopback DDS domain, never the hardware's.
+HW_DOMAIN = 1
+SIM_DOMAIN = 31
+MJLAB_ROOT = Path(os.environ.get("MJLAB_ROOT", Path.home() / "mjlab"))
+# Joint parameters of the simulated arm (v3-fixed-arm scene). NOT robot measurements:
+# use them only for the --mujoco feedforward, and update them if the scene changes.
+SIM_ARMATURE = np.array([0.0278, 0.0281, 0.0281, 0.00173, 0.00173, 0.00173])   # kg m^2
+SIM_DAMPING = np.array([0.34, 0.29122, 0.29122, 0.03013, 0.03013, 0.03013])   # N m s/rad
+OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
 SAFE_RETURN_S = 3.0
 
 
@@ -107,6 +118,30 @@ def plan_to_poses(q_start, poses, rpy=None, dt=DT, duration=None, caps=None,
         raise ee_traj.ReferenceError(
             "planned trajectory is not executable:\n  - " + "\n  - ".join(issues))
     return t, q, dq, ddq
+
+
+def dynamic_torque(q_ref, dq_ref, ddq_ref):
+    """Gravity-free joint torque the SIMULATED arm needs along a reference -> (n, 6).
+
+    Link inertia + Coriolis, plus the scene's rotor inertia and viscous damping.
+
+    Gravity is subtracted because the controller already compensates it at the measured q.
+    Coulomb friction is left out. SIM_* are scene values, so do not use this on the robot.
+    """
+    import pinocchio
+
+    model = arm_ff.GRAV_MODEL
+    data = model.createData()
+    zero = np.zeros(model.nv)
+    v, a = zero.copy(), zero.copy()
+    out = np.zeros((len(q_ref), NUM_MOTORS))
+    for k in range(len(q_ref)):
+        q = arm_ik.mj_arm_to_pin(q_ref[k])
+        v[:NUM_MOTORS], a[:NUM_MOTORS] = dq_ref[k], ddq_ref[k]
+        full = pinocchio.rnea(model, data, q, v, a).copy()
+        out[k] = (full - pinocchio.rnea(model, data, q, zero, zero))[:NUM_MOTORS]
+    return (out + SIM_ARMATURE * np.asarray(ddq_ref, float)
+            + SIM_DAMPING * np.asarray(dq_ref, float))
 
 
 # Hardware controller
@@ -253,7 +288,7 @@ class SmoothMoveController:
 
     # -- execution --------------------------------------------------------- #
 
-    def follow(self, t, q_ref, dq_ref, watchdog=True):
+    def follow(self, t, q_ref, dq_ref, watchdog=True, tau_dyn=None):
         """Stream a planned trajectory at 1/dt Hz. -> log dict.
 
         Paced against the TRAJECTORY clock, not per-iteration, so the motion cannot drift
@@ -261,6 +296,9 @@ class SmoothMoveController:
 
         No entry ramp: the trajectory starts at the measured q by construction, so its own
         zero-velocity, zero-acceleration start IS the gentle entry.
+
+        ``tau_dyn`` is an optional gravity-free joint torque per sample (see
+        ``dynamic_torque``), added to the gravity feedforward before the command clamp.
         """
         n = len(t)
         log = {k: np.zeros((n, NUM_MOTORS)) for k in
@@ -271,6 +309,7 @@ class SmoothMoveController:
         log["abort_reason"] = None
         log["overrun_ms"] = 0.0
 
+        recorded = 0
         t0 = time.perf_counter()
         try:
             for k in range(n):
@@ -287,12 +326,16 @@ class SmoothMoveController:
                             f"at t={t[k]:.3f}s")
 
                 tau_cmd = self.feedforward(q, dq)
+                if tau_dyn is not None:
+                    lim = arm_ff.FF_CLAMP_FRAC * arm_ff.TAU_LIMIT
+                    tau_cmd = np.clip(tau_cmd + arm_ff.motor_tau(tau_dyn[k]), -lim, lim)
                 self._write(q_ref[k], dq_ref[k], tau_cmd)
 
                 log["q"][k] = q
                 log["dq"][k] = dq
                 log["tau_meas"][k] = tau_meas
                 log["tau_cmd"][k] = tau_cmd
+                recorded = k + 1
 
                 sleep = (k + 1) * self.dt - (time.perf_counter() - t0)
                 if sleep > 0:
@@ -305,6 +348,10 @@ class SmoothMoveController:
         except TrackingAbort as e:
             log["abort_reason"] = str(e)
             print(f"[smooth] ABORT: {e}")
+        # Drop samples an abort never reached; zeros there would read as tracking error.
+        for key in ("q", "dq", "tau_meas", "tau_cmd", "q_ref", "dq_ref"):
+            log[key] = log[key][:recorded]
+        log["t"] = np.asarray(t)[:recorded]
         return log
 
     def safe_return(self, duration=SAFE_RETURN_S):
@@ -344,6 +391,9 @@ class SmoothMoveController:
 def report_tracking(log):
     """Print measured-vs-reference tracking, including EE error."""
     q, q_ref = log["q"], log["q_ref"]
+    if len(q) == 0:
+        print("[smooth] no samples recorded; nothing to report")
+        return
     err = q - q_ref
     print(f"\n{'joint':<20}{'RMS err':>12}{'max err':>12}{'|tau|meas':>12}")
     for j in range(NUM_MOTORS):
@@ -451,6 +501,93 @@ def _plot(t, q, dq, ddq, path, linear=None):
     print(f"[smooth] wrote {path}")
 
 
+def plot_tracking(log, path, title="tracking"):
+    """Save measured-vs-reference and error curves (PNG) plus the raw log (NPZ)."""
+    if len(log["q"]) == 0:
+        print("[smooth] no samples recorded; tracking plot skipped")
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t, q, q_ref = log["t"], log["q"], log["q_ref"]
+    model = ee_traj.build_arm_model()
+    ee_err = (ee_traj.ee_positions_of(q, model)
+              - ee_traj.ee_positions_of(q_ref, model)) * 1e3
+    dist = np.linalg.norm(ee_err, axis=1)
+    rot = np.degrees(ee_traj.orientation_error(q, q_ref, model))
+    err = (q - q_ref) * 1e3
+    np.savez(path.with_suffix(".npz"), ee_err_mm=ee_err, rot_err_deg=rot,
+             **{k: log[k] for k in ("t", "q", "q_ref", "dq", "dq_ref",
+                                    "tau_meas", "tau_cmd", "complete")})
+    print(f"[smooth] wrote {path.with_suffix('.npz')}")
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        print(f"[smooth] (plot skipped: {e})")
+        return
+
+    def rms(x):
+        return float(np.sqrt(np.mean(np.square(x))))
+
+    fig, ax = plt.subplots(4, 1, figsize=(11, 13), sharex=True)
+    for j in range(NUM_MOTORS):
+        name = arm_ik.IK_MODEL.names[j + 1]
+        ax[0].plot(t, q[:, j], color=f"C{j}", lw=1.4, label=name)
+        ax[0].plot(t, q_ref[:, j], color=f"C{j}", lw=1.0, ls="--")
+        ax[1].plot(t, err[:, j], color=f"C{j}", lw=1.2,
+                   label=f"{name} (RMS {rms(err[:, j]):.1f})")
+    for i, axis in enumerate("xyz"):
+        ax[2].plot(t, ee_err[:, i], lw=1.1, label=f"{axis} (RMS {rms(ee_err[:, i]):.2f})")
+    ax[2].plot(t, dist, "k", lw=1.6,
+               label=f"norm (RMS {rms(dist):.2f}, max {dist.max():.2f})")
+    ax[3].plot(t, rot, "k", lw=1.4, label=f"RMS {rms(rot):.2f}, max {rot.max():.2f}")
+    ax[0].set_title("joint position (solid = measured, dashed = reference)", fontsize=10)
+    ax[1].set_title("joint error (measured - reference)", fontsize=10)
+    ax[2].set_title("EE position error, FK(measured) - FK(reference)", fontsize=10)
+    ax[3].set_title("EE orientation error", fontsize=10)
+    for a, lab in zip(ax, ["q [rad]", "error [mrad]", "error [mm]", "error [deg]"]):
+        a.set_ylabel(lab)
+        a.grid(alpha=0.3)
+        a.legend(fontsize=7, ncol=3)
+    ax[3].set_xlabel("t [s]")
+    if not log["complete"]:
+        title += f" -- ABORTED: {log['abort_reason']}"
+    fig.suptitle(title, fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    print(f"[smooth] wrote {path}")
+
+
+def start_mujoco(viewer=True):
+    """Launch the MuJoCo robot at the power-on rest pose -> (process, log path)."""
+    script = MJLAB_ROOT / "scripts" / "sim2sim" / "dds_sim_robot.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"{script} not found; set MJLAB_ROOT")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = OUTPUT_DIR / "mujoco_sim.log"
+    cmd = [sys.executable, "-u", str(script), "--robot", "v3-fixed-arm",
+           "--dds-domain", str(SIM_DOMAIN), "--net-interface", "lo",
+           "--init-pose", "rest", "--viewer" if viewer else "--no-viewer"]
+    with open(log_path, "w") as f:
+        # Own session: Ctrl-C must not kill the simulator before safe_return finishes.
+        proc = subprocess.Popen(cmd, cwd=MJLAB_ROOT, stdout=f, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    print(f"[smooth] MuJoCo started (pid {proc.pid}), log: {log_path}")
+    return proc, log_path
+
+
+def stop_mujoco(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 # CLI
 
 def _parse_args(argv=None):
@@ -480,6 +617,14 @@ def _parse_args(argv=None):
                     help="plan, validate and plot; no DDS, no motion")
     ap.add_argument("--sim", action="store_true",
                     help="closed-loop rollout against a perturbed pinocchio plant")
+    ap.add_argument("--mujoco", action="store_true",
+                    help="launch the MuJoCo robot, run the move on it over loopback DDS "
+                         f"(domain {SIM_DOMAIN}, never the hardware's), then plot the error")
+    ap.add_argument("--headless", action="store_true",
+                    help="--mujoco only: no viewer window")
+    ap.add_argument("--no-dyn-ff", action="store_true",
+                    help="--mujoco only: gravity feedforward alone, without the inertial/"
+                         "Coriolis/damping term (the robot never gets that term)")
     ap.add_argument("--compare-linear", action="store_true",
                     help="overlay pineapple_arm.py's linear blend -- the anti-jerk claim")
     ap.add_argument("--mass-scale", type=float, default=1.15,
@@ -489,8 +634,18 @@ def _parse_args(argv=None):
                          "effective ones. Makes the rollout ~13x softer than the robot; "
                          "for isolating the profile from the servo, not for prediction.")
     ap.add_argument("--plot", default=Path(__file__).resolve().parents[1] / "output" / "smooth_move.png")
+    ap.add_argument("--track-plot", default=OUTPUT_DIR / "smooth_move_tracking.png",
+                    help="tracking-error figure for --sim, --mujoco and the robot; "
+                         "the raw log is saved next to it as .npz")
     ap.add_argument("--yes", action="store_true", help="skip the on-robot confirmation")
     args = ap.parse_args(argv)
+    if args.mujoco and (args.net or args.dry_run or args.sim or args.compare_linear):
+        ap.error("--mujoco always uses loopback and excludes the offline modes; "
+                 "drop the interface / --dry-run / --sim / --compare-linear")
+    if args.headless and not args.mujoco:
+        ap.error("--headless needs --mujoco")
+    if args.no_dyn_ff and not args.mujoco:
+        ap.error("--no-dyn-ff needs --mujoco")
 
     for name in ("dt", "duration", "dq_max", "ddq_max", "jerk_max", "mass_scale"):
         v = getattr(args, name)
@@ -539,13 +694,32 @@ def main(argv=None):
         q_start = None   # taken from the robot below
 
     controller = None
+    sim_proc = None
+    track_log = None
     try:
-        if not offline:
+        if args.mujoco:
+            from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+            ChannelFactoryInitialize(SIM_DOMAIN, "lo")
+            controller = SmoothMoveController(dt=args.dt, use_friction=args.friction)
+            if controller.wait_for_state(1.0):
+                print(f"[smooth] another simulator already publishes on domain "
+                      f"{SIM_DOMAIN}; close it first")
+                return 2
+            sim_proc, sim_log = start_mujoco(viewer=not args.headless)
+            deadline = time.perf_counter() + 60.0
+            while not controller.wait_for_state(0.5):
+                if sim_proc.poll() is not None or time.perf_counter() > deadline:
+                    print(f"[smooth] MuJoCo did not come up; see {sim_log}")
+                    return 2
+            time.sleep(1.0)   # let the window open and the rest pose settle
+            q_start = controller.snapshot()[0]
+            print(f"[smooth] simulated start q = {np.round(q_start, 4).tolist()}")
+        elif not offline:
             from unitree_sdk2py.core.channel import ChannelFactoryInitialize
             print("WARNING: ensure there are no obstacles around the robot.")
             if not args.yes:
                 input("Press Enter to continue...")
-            ChannelFactoryInitialize(1, args.net or "lo")
+            ChannelFactoryInitialize(HW_DOMAIN, args.net or "lo")
             controller = SmoothMoveController(dt=args.dt, use_friction=args.friction)
             if not controller.wait_for_state():
                 print("[smooth] no rt/lowstate received -- refusing to command. "
@@ -590,9 +764,15 @@ def main(argv=None):
                   f"effective kp = {np.round(KP * S, 1).tolist()} ---")
             report_tracking(log)
             _plot(t, q, dq, ddq, args.plot)
+            log["t"] = t
+            plot_tracking(log, args.track_plot,
+                          title=f"pinocchio rollout, plant mass x{args.mass_scale}")
             return 0
 
-        log = controller.follow(t, q, dq)
+        # Simulation only: untested on the robot, whose feedforward stays gravity-only.
+        tau_dyn = dynamic_torque(q, dq, ddq) if args.mujoco and not args.no_dyn_ff else None
+        log = controller.follow(t, q, dq, tau_dyn=tau_dyn)
+        track_log = log
         report_tracking(log)
         return 0 if log["complete"] else 2
 
@@ -610,6 +790,15 @@ def main(argv=None):
         if controller is not None:
             try:
                 controller.safe_return()
+            except Exception:
+                traceback.print_exc()
+        if sim_proc is not None:
+            stop_mujoco(sim_proc)
+        # Plot last: rendering takes seconds and must not delay safe_return.
+        if track_log is not None:
+            try:
+                plot_tracking(track_log, args.track_plot,
+                              title="MuJoCo tracking" if args.mujoco else "robot tracking")
             except Exception:
                 traceback.print_exc()
 
